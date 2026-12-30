@@ -97,14 +97,14 @@ object MediaProbe {
         try {
             val retriever = MediaMetadataRetriever()
             retriever.setDataSource(context, uri)
-            val w = retriever.extract(METADATA_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            val h = retriever.extract(METADATA_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val w = retriever.extractMetadata(METADATA_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(METADATA_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             if (w > 0 && h > 0) {
-                val rotRaw = retriever.extract(METADATA_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                val rotRaw = retriever.extractMetadata(METADATA_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                 val rotation = ((rotRaw % 360) + 360) % 360
                 val swapped = rotation == 90 || rotation == 270
-                val duration = retriever.extract(METADATA_DURATION)?.toLongOrNull() ?: 0L
-                val bitrate = retriever.extract(METADATA_BITRATE)?.toLongOrNull() ?: 0L
+                val duration = retriever.extractMetadata(METADATA_DURATION)?.toLongOrNull() ?: 0L
+                val bitrate = retriever.extractMetadata(METADATA_BITRATE)?.toLongOrNull() ?: 0L
                 retriever.release()
                 return MediaProbeInfo(
                     isVideo = true,
@@ -150,7 +150,7 @@ object MediaProbe {
     private fun durationViaRetriever(context: Context, uri: Uri): Long = try {
         val r = MediaMetadataRetriever()
         r.setDataSource(context, uri)
-        val d = r.extract(METADATA_DURATION)?.toLongOrNull() ?: 0L
+        val d = r.extractMetadata(METADATA_DURATION)?.toLongOrNull() ?: 0L
         r.release()
         d
     } catch (t: Throwable) {
