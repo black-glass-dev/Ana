@@ -46,11 +46,52 @@ jobs:
       - name: Make wrapper executable
         run: chmod +x gradlew
 
+      # Gradle output is mirrored into ::error:: annotations on failure so the
+      # exact compiler errors are readable via the Checks API (the raw log
+      # host is not reachable from every network).
       - name: Unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: |
+          set +e
+          ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee /tmp/gradle.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "### Gradle failure (unit tests) — error lines" >> "$GITHUB_STEP_SUMMARY"
+            grep -nE "(^e: |error:|FAILURE|What went wrong|Could not|Exception|Caused by)" /tmp/gradle.log | head -80 | while IFS= read -r line; do
+              echo "::error::$line"
+              echo "$line" >> "$GITHUB_STEP_SUMMARY"
+            done
+            echo "### Tail" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 120 /tmp/gradle.log >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
 
       - name: Assemble APKs (debug + release)
-        run: ./gradlew assembleDebug assembleRelease --stacktrace
+        run: |
+          set +e
+          ./gradlew assembleDebug assembleRelease --stacktrace 2>&1 | tee /tmp/gradle2.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "### Gradle failure (assemble) — error lines" >> "$GITHUB_STEP_SUMMARY"
+            grep -nE "(^e: |error:|FAILURE|What went wrong|Could not|Exception|Caused by|FAILED)" /tmp/gradle2.log | head -80 | while IFS= read -r line; do
+              echo "::error::$line"
+              echo "$line" >> "$GITHUB_STEP_SUMMARY"
+            done
+            echo "### Tail" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 160 /tmp/gradle2.log >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-${{ github.run_number }}
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+            /tmp/gradle.log
+            /tmp/gradle2.log
+          if-no-files-found: ignore
 
       - name: Rename artifacts
         run: |
