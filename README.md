@@ -92,9 +92,12 @@ docs/                      Research, plan, architecture, QA, Play Store guide
 
 ## Status
 
-v1.0 code-complete: CI builds debug + release APKs; **on-device QA by the
-owner is the next step** (see checklist). Stack: Kotlin · minSdk 26 ·
-compile/target SDK 35 · ABIs arm64-v8a / armeabi-v7a / x86_64.
+v1.1: CI builds debug + release APKs; **on-device QA by the owner is the
+next step** (see checklist). Hardened startup (fallback shader path, crash
+reporter + in-app diagnostics sharing), Apple-style spring-physics UI
+animations, grouped settings cards, "Open with Unanamorphic" intent filters.
+Stack: Kotlin · minSdk 26 · compile/target SDK 35 ·
+ABIs arm64-v8a / armeabi-v7a / x86_64.
 
 ## License
 

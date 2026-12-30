@@ -212,6 +212,7 @@ class PreviewController(
     // --------------------------------------------------------- GLSurfaceView
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+      try {
         lens.init()
         glReady = true
         GLES20.glClearColor(0.02f, 0.02f, 0.03f, 1f)
@@ -243,6 +244,11 @@ class PreviewController(
             }
             pendingVideo?.let { attachPlayer(it, st) }
         }
+      } catch (t: Throwable) {
+        // A dead GL thread must never take the whole app down with it.
+        android.util.Log.e("PreviewController", "onSurfaceCreated failed (continuing)", t)
+        glReady = false
+      }
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -251,7 +257,10 @@ class PreviewController(
         GLES20.glViewport(0, 0, width, height)
     }
 
+    private var drawFrameLogged = false
+
     override fun onDrawFrame(gl: GL10?) {
+      try {
         if (!glReady) return
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         val timeSec = (SystemClock.uptimeMillis() % 60_000L) / 1000f
@@ -319,5 +328,11 @@ class PreviewController(
             Mode.NONE -> Unit
         }
         LensGL.checkGlError("preview draw")
+      } catch (t: Throwable) {
+        if (!drawFrameLogged) {
+            drawFrameLogged = true
+            android.util.Log.e("PreviewController", "onDrawFrame failed", t)
+        }
+      }
     }
 }

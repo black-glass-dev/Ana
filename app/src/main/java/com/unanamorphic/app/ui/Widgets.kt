@@ -74,7 +74,7 @@ object Ui {
             setPadding(dp(context, 18f), dp(context, 12f), dp(context, 18f), dp(context, 12f))
             isClickable = true
             setOnClickListener { onClick() }
-        }
+        }.also { SpringPress.attach(it) }
 
     fun ghostButton(context: Context, text: String, onClick: () -> Unit): TextView =
         TextView(context).apply {
@@ -87,7 +87,7 @@ object Ui {
             setPadding(dp(context, 16f), dp(context, 10f), dp(context, 16f), dp(context, 10f))
             isClickable = true
             setOnClickListener { onClick() }
-        }
+        }.also { SpringPress.attach(it) }
 
     /** Pill chip whose selected state the caller refreshes via [stylePill]. */
     fun pill(context: Context, text: String, onClick: () -> Unit): TextView =
@@ -100,7 +100,7 @@ object Ui {
             isClickable = true
             setOnClickListener { onClick() }
             stylePill(this, false, context)
-        }
+        }.also { SpringPress.attach(it) }
 
     fun stylePill(view: TextView, selected: Boolean, context: Context) {
         if (selected) {
@@ -126,7 +126,13 @@ class SliderRow(
 ) : LinearLayout(context) {
 
     private val valueLabel: TextView =
-        Ui.label(context, spec.format(initial), 12f, UiColors.accent, bold = true)
+        Ui.label(context, spec.format(initial), 12f, UiColors.accent, bold = true).apply {
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+        }
+    private val labelPop = SpringValue(1f) { v ->
+        valueLabel.scaleX = v
+        valueLabel.scaleY = v
+    }
     private val seekBar: SeekBar = SeekBar(context)
     private var fromUser = false
 
@@ -155,7 +161,12 @@ class SliderRow(
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(context, 34f))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(seek: SeekBar?) { fromUser = true }
-                override fun onStopTrackingTouch(seek: SeekBar?) { fromUser = false }
+                override fun onStopTrackingTouch(seek: SeekBar?) {
+                    fromUser = false
+                    // tactile confirmation: value pops, spring-settles to 1
+                    labelPop.snapTo(1.22f)
+                    labelPop.animateTo(1f, response = 0.38f, damping = 0.48f)
+                }
                 override fun onProgressChanged(seek: SeekBar?, progress: Int, fromTouch: Boolean) {
                     val v = value
                     valueLabel.text = spec.format(v)

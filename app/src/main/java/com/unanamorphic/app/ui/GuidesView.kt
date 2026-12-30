@@ -77,6 +77,22 @@ class GuidesView(context: Context) : View(context) {
         val left = (w - fw) / 2f
         val top = (h - fh) / 2f
         canvas.drawRect(left, top, left + fw, top + fh, framePaint)
+        // Viewfinder corner brackets (pro-monitor touch)
+        val cl = 54f
+        val sw = 5f
+        val corner = Paint(framePaint).apply { strokeWidth = sw * 1.6f }
+        // top-left
+        canvas.drawLine(left, top, left + cl, top, corner)
+        canvas.drawLine(left, top, left, top + cl, corner)
+        // top-right
+        canvas.drawLine(left + fw - cl, top, left + fw, top, corner)
+        canvas.drawLine(left + fw, top, left + fw, top + cl, corner)
+        // bottom-left
+        canvas.drawLine(left, top + fh - cl, left, top + fh, corner)
+        canvas.drawLine(left, top + fh, left + cl, top + fh, corner)
+        // bottom-right
+        canvas.drawLine(left + fw, top + fh - cl, left + fw, top + fh, corner)
+        canvas.drawLine(left + fw - cl, top + fh, left + fw, top + fh, corner)
         val label = String.format(java.util.Locale.US, "%.2f:1", displayAR)
         canvas.drawText(label, left + 10f, top + 34f, textPaint)
     }

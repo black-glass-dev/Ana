@@ -30,6 +30,11 @@ class LensGL {
     private var progOes: Program? = null
     private var prog2d: Program? = null
 
+    /** False if even the fallback program failed — draw() then no-ops. */
+    @Volatile
+    var available: Boolean = false
+        private set
+
     private val quadPositions: FloatBuffer = quad(
         floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     )
@@ -41,11 +46,36 @@ class LensGL {
         ByteBuffer.allocateDirect(data.size * 4).order(ByteOrder.nativeOrder())
             .asFloatBuffer().apply { put(data); position(0) }
 
+    /**
+     * Compiles the lens programs. NEVER throws: a GPU driver that rejects
+     * the full shader gets the minimal passthrough instead, and if even
+     * that fails we mark unavailable (draw no-ops) — the app must survive
+     * its own first frame on every device. (v1.0 crashed here via an
+     * uncaught IllegalStateException on the GL thread.)
+     */
     fun init() {
         if (progOes != null) return
-        progOes = Program(compileProgram(Shaders.fragmentOes), true)
-        prog2d = Program(compileProgram(Shaders.fragment2d), false)
-        Log.i(TAG, "LensGL ready (OES=${progOes!!.handle}, 2D=${prog2d!!.handle})")
+        try {
+            progOes = Program(compileProgram(Shaders.fragmentOes), true)
+            prog2d = Program(compileProgram(Shaders.fragment2d), false)
+            available = true
+            Log.i(TAG, "LensGL ready (OES=${progOes!!.handle}, 2D=${prog2d!!.handle})")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Full lens shader failed, trying fallback passthrough", t)
+            runCatching { progOes?.let { GLES20.glDeleteProgram(it.handle) } }
+            runCatching { prog2d?.let { GLES20.glDeleteProgram(it.handle) } }
+            progOes = null
+            prog2d = null
+            try {
+                progOes = Program(compileProgram(Shaders.fragmentFallbackOes), true)
+                prog2d = Program(compileProgram(Shaders.fragmentFallback2d), false)
+                available = true
+                Log.w(TAG, "LensGL FALLBACK passthrough active (effects degraded)")
+            } catch (t2: Throwable) {
+                Log.e(TAG, "Fallback shader also failed; rendering disabled", t2)
+                available = false
+            }
+        }
     }
 
     fun release() {
@@ -110,8 +140,8 @@ class LensGL {
         rotation: Int,
         timeSec: Float
     ) {
-        val prog = (if (useExternal) progOes else prog2d)
-            ?: throw IllegalStateException("LensGL not initialised")
+        if (!available) return
+        val prog = (if (useExternal) progOes else prog2d) ?: return
         GLES20.glUseProgram(prog.handle)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)

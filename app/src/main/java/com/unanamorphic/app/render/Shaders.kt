@@ -148,8 +148,8 @@ object Shaders {
             float vW = 0.0;
             vec3 hBlur = vec3(0.0);
             float hW = 0.0;
-            for (int i = -3; i <= 3; i++) {
-                float fi = float(i);
+            for (int i = 0; i < 7; i++) {
+                float fi = float(i) - 3.0;
                 float wgt = 1.0 / (1.0 + abs(fi) * 0.9);
                 vec3 vs = sampleAt(suv + vec2(0.0, fi * vLen) * texel).rgb;
                 vec3 hs = sampleAt(suv + vec2(fi * hLen, 0.0) * texel).rgb;
@@ -191,14 +191,14 @@ object Shaders {
                 float denom = max(1.0 - uFlareThreshold, 0.02);
                 vec3 acc = vec3(0.0);
                 float wSum = 0.0;
-                for (int i = -12; i <= 12; i++) {
-                    if (i == 0) continue;
-                    float fi = float(i);
+                for (int i = 0; i < 25; i++) {
+                    float fi = float(i) - 12.0;
                     float t = abs(fi) / 12.0;
-                    float off = sign(fi) * reach * pow(t, 1.5);
+                    float off = sign(fi) * reach * pow(max(t, 0.001), 1.5);
                     vec3 s = sampleAt(suv + vec2(off, 0.0)).rgb;
                     float bright = pow(clamp((luminance(s) - uFlareThreshold) / denom, 0.0, 1.0), 1.4);
                     float wgt = bright * (1.0 - t * 0.55);
+                    if (abs(fi) < 0.5) { wgt = 0.0; }
                     acc += s * wgt;
                     wSum += wgt;
                 }
@@ -253,4 +253,27 @@ object Shaders {
         "precision highp float;\n" +
             "uniform sampler2D uTex;\n" +
             fragmentBody
+
+    // ---- Emergency fallbacks -------------------------------------------------
+    // If a device GPU driver rejects the full lens program, LensGL falls back
+    // to these minimal passthroughs (mediump = universally supported) so the
+    // app still plays media instead of dying on its GL thread at launch.
+
+    private val fallbackBody: String = """
+        varying vec2 vUv;
+        void main() {
+            gl_FragColor = texture2D(uTex, vUv);
+        }
+    """.trimIndent()
+
+    val fragmentFallbackOes: String =
+        "#extension GL_OES_texture_external : require\n" +
+            "precision mediump float;\n" +
+            "uniform samplerExternalOES uTex;\n" +
+            fallbackBody
+
+    val fragmentFallback2d: String =
+        "precision mediump float;\n" +
+            "uniform sampler2D uTex;\n" +
+            fallbackBody
 }

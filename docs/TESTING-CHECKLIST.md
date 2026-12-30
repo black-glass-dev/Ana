@@ -9,6 +9,10 @@ file type (screen recording helps!). — CI শুধু বিল্ড ও ম
 ## 1. Install & first launch
 - [ ] APK installs (allow "install unknown apps" if prompted), icon looks right
 - [ ] App opens without crash; empty state shows Import / Test chart
+- [ ] Buttons/pills spring-pop when pressed; tab switches slide panels in
+- [ ] **If it ever crashes:** reopen the app → **Lens tab → Share diagnostics**
+      → send that text. It contains the exact crash stack trace — that is how
+      the fix gets made (the app now records crashes instead of dying silently).
 - [ ] Title bar shows **C++ NDK** badge (means the native lib loaded). If it
       says "Kotlin", report it — specify phone model.
 

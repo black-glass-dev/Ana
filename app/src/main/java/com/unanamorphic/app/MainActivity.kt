@@ -40,6 +40,9 @@ import com.unanamorphic.app.model.Presets
 import com.unanamorphic.app.native.NativeBridge
 import com.unanamorphic.app.render.PreviewController
 import com.unanamorphic.app.ui.GuidesView
+import com.unanamorphic.app.ui.LensMarkView
+import com.unanamorphic.app.ui.PanelMotion
+import com.unanamorphic.app.ui.SpringValue
 import com.unanamorphic.app.ui.SliderRow
 import com.unanamorphic.app.ui.Ui
 import com.unanamorphic.app.ui.UiColors
@@ -99,6 +102,8 @@ class MainActivity : AppCompatActivity() {
     private val targetChips = HashMap<String, TextView>()
     private var squeezeChips = HashMap<TextView, Float>()
     private var guidesOn = true
+    private var heightSpring: SpringValue? = null
+    private var playStyledPlaying: Boolean? = null
     private var scrubbing = false
     private lateinit var presetGrid: LinearLayout
 
@@ -129,8 +134,10 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------- lifecycle
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashReporter()
         loadPrefs()
         setContentView(buildUi())
+        try {
         preview = PreviewController(this, glView, object : PreviewController.Listener {
             override fun onPrepared(durationMs: Long) {
                 runOnUiThread {
@@ -145,9 +152,35 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { updateTransport() }
             }
         })
-        applyParams(params, refreshControls = true)
+        } catch (t: Throwable) {
+            android.util.Log.e("MainActivity", "Preview controller init failed (UI still usable)", t)
+            preview = null
+        }
+        try {
+            applyParams(params, refreshControls = true)
+        } catch (t: Throwable) {
+            android.util.Log.e("MainActivity", "Initial params apply failed", t)
+        }
         updateGuides()
+        handleIntent(intent)
         mainHandler.post(transportTicker)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        val type = intent.type ?: contentResolver.getType(uri) ?: ""
+        when {
+            type.startsWith("video") -> importVideo(uri)
+            type.startsWith("image") -> importImage(uri)
+            else -> importVideo(uri) // probe inside import decides / errors readably
+        }
     }
 
     override fun onPause() {
@@ -383,8 +416,10 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 12f))
         }
-        col.addView(Ui.label(this, "◉", 38f, UiColors.accent, bold = true).apply {
-            gravity = Gravity.CENTER
+        col.addView(LensMarkView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                Ui.dp(this@MainActivity, 88f), Ui.dp(this@MainActivity, 68f)
+            ).apply { gravity = Gravity.CENTER_HORIZONTAL }
         })
         col.addView(Ui.label(this, "Import a video or photo", 16f, UiColors.textHi, bold = true).apply {
             gravity = Gravity.CENTER
@@ -478,16 +513,51 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------------------------------------------------------------- panels
+    /** Rounded settings card used across panels (studio-grade grouping). */
+    private fun card(parent: LinearLayout): LinearLayout {
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.glassBg(UiColors.panel, UiColors.stroke, 16f, this@MainActivity)
+            setPadding(
+                Ui.dp(this@MainActivity, 14f), Ui.dp(this@MainActivity, 8f),
+                Ui.dp(this@MainActivity, 14f), Ui.dp(this@MainActivity, 12f)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 10f) }
+        }
+        parent.addView(c)
+        return c
+    }
+
+    private fun divider(parent: LinearLayout) {
+        parent.addView(View(this).apply {
+            setBackgroundColor(UiColors.stroke)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 1f)
+            ).apply {
+                topMargin = Ui.dp(this@MainActivity, 2f)
+                bottomMargin = Ui.dp(this@MainActivity, 2f)
+            }
+        })
+    }
+
     private fun buildLensPanel(parent: LinearLayout) {
         val panel = panel(parent, "lens")
-        panel.addView(Ui.sectionTitle(this, "Virtual glass — presets"))
+
+        // Presets card
+        val presetCard = card(panel)
+        presetCard.addView(Ui.sectionTitle(this, "Virtual glass — presets"))
         presetNameLabel = Ui.label(this, "Custom", 12f, UiColors.amber, bold = true)
-        panel.addView(presetNameLabel)
+        presetCard.addView(presetNameLabel)
         presetGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        panel.addView(presetGrid)
+        presetCard.addView(presetGrid)
         rebuildPresetGrid()
 
-        panel.addView(Ui.sectionTitle(this, "Squeeze"))
+        // Squeeze card
+        val squeezeCard = card(panel)
+        squeezeCard.addView(Ui.sectionTitle(this, "Squeeze"))
         val squeezeSpec = ParamSpec(
             "squeeze", "Squeeze factor", ParamSpecs.GROUP_GEOMETRY, 1.0f, 2.2f,
             "Real lenses: 1.33× · 1.5× · 1.6× · 1.8× · 2×"
@@ -495,8 +565,7 @@ class MainActivity : AppCompatActivity() {
         squeezeRow = SliderRow(this, squeezeSpec, params.squeeze) { v ->
             onParamChanged("squeeze", v)
         }
-        panel.addView(squeezeRow!!)
-        // quick chips
+        squeezeCard.addView(squeezeRow!!)
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(this@MainActivity, 2f), 0, Ui.dp(this@MainActivity, 8f))
@@ -515,9 +584,8 @@ class MainActivity : AppCompatActivity() {
             squeezeChips[chip] = v
             chipRow.addView(chip)
         }
-        panel.addView(chipRow)
-
-        panel.addView(Ui.hintText(this, "Lens direction"))
+        squeezeCard.addView(chipRow)
+        squeezeCard.addView(Ui.hintText(this, "Lens direction"))
         modeSeg = SegControl(this, listOf("De-squeeze · widen", "Squeeze · narrow")) { idx ->
             params = params.copy(squeezeMode = idx).validated()
             preview?.params = params
@@ -526,9 +594,11 @@ class MainActivity : AppCompatActivity() {
             adjustPlayerHeight()
             presetNameLabel.text = "Custom"
         }
-        panel.addView(modeSeg!!)
+        squeezeCard.addView(modeSeg!!)
 
-        panel.addView(Ui.sectionTitle(this, "Framing"))
+        // Framing card
+        val framingCard = card(panel)
+        framingCard.addView(Ui.sectionTitle(this, "Framing"))
         val targetOptions = listOf(
             "Auto" to 0f, "Scope 2.39" to 2.39f, "Ultra 2.76" to 2.76f,
             "1.85" to 1.85f, "16:9" to 1.7778f
@@ -550,7 +620,7 @@ class MainActivity : AppCompatActivity() {
             targetRowView.addView(chip)
         }
         targetScroll.addView(targetRowView)
-        panel.addView(targetScroll)
+        framingCard.addView(targetScroll)
 
         val targetSpec = ParamSpec(
             "targetAspect", "Custom framing", ParamSpecs.GROUP_GEOMETRY, 1.0f, 3.2f,
@@ -561,11 +631,12 @@ class MainActivity : AppCompatActivity() {
         ) { v ->
             onParamChanged("targetAspect", v)
         }
-        panel.addView(targetRow!!)
+        framingCard.addView(targetRow!!)
 
+        // Actions
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, Ui.dp(this@MainActivity, 10f), 0, Ui.dp(this@MainActivity, 4f))
+            setPadding(0, Ui.dp(this@MainActivity, 14f), 0, Ui.dp(this@MainActivity, 4f))
         }
         actions.addView(Ui.ghostButton(this, "Save as preset") { promptSavePreset() })
         val gap = View(this).apply {
@@ -584,8 +655,15 @@ class MainActivity : AppCompatActivity() {
             this,
             "Engine: OpenGL ES shader (shared by preview + export) · " +
                 "C++17/NDK core (${NativeBridge.version()}) · Hardware MediaCodec"
-        )
+        ).apply { setPadding(0, Ui.dp(this@MainActivity, 10f), 0, 0) }
         panel.addView(engineInfo)
+
+        panel.addView(Ui.ghostButton(this, "Share diagnostics") { shareDiagnostics() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 10f) }
+        })
     }
 
     private fun buildGroupPanel(
@@ -594,12 +672,15 @@ class MainActivity : AppCompatActivity() {
         val panel = panel(parent, key)
         panel.addView(Ui.sectionTitle(this, group))
         if (note != null) panel.addView(Ui.hintText(this, note))
-        for (spec in ParamSpecs.byGroup(group)) {
+        val groupCard = card(panel)
+        val specs = ParamSpecs.byGroup(group)
+        specs.forEachIndexed { idx, spec ->
             val row = SliderRow(this, spec, params.get(spec.key)) { v ->
                 onParamChanged(spec.key, v)
             }
             sliderRows[spec.key] = row
-            panel.addView(row)
+            groupCard.addView(row)
+            if (idx < specs.size - 1) divider(groupCard)
         }
     }
 
@@ -680,7 +761,10 @@ class MainActivity : AppCompatActivity() {
     private fun selectTab(key: String, fire: Boolean = true) {
         for ((k, v) in tabPanels) v.visibility = if (k == key) View.VISIBLE else View.GONE
         for ((k, pill) in tabPills) Ui.stylePill(pill, k == key, this)
-        if (fire) glView.requestRender()
+        if (fire) {
+            tabPanels[key]?.let { PanelMotion.animateIn(it) }
+            glView.requestRender()
+        }
     }
 
     // ---------------------------------------------------------------- presets
@@ -839,15 +923,31 @@ class MainActivity : AppCompatActivity() {
             Ui.dp(this, 130f), Ui.dp(this, 320f)
         )
         val lp = playerBox.layoutParams
-        if (abs(lp.height - target) > 2) {
+        if (lp.height <= 0) {
             lp.height = target
             playerBox.layoutParams = lp
+            return
         }
+        // Critically-damped layout spring: buttery height morphs, no overshoot.
+        val spring = heightSpring ?: SpringValue(lp.height.toFloat()) { v ->
+            val p = playerBox.layoutParams
+            p.height = v.toInt().coerceAtLeast(1)
+            playerBox.layoutParams = p
+        }.also { heightSpring = it }
+        spring.animateTo(target.toFloat(), response = 0.45f, damping = 0.88f)
     }
 
     private fun toggleGuides() {
         guidesOn = !guidesOn
-        guidesView.visibility = if (guidesOn) View.VISIBLE else View.GONE
+        if (guidesOn) {
+            guidesView.visibility = View.VISIBLE
+            guidesView.alpha = 0f
+            SpringValue(0f) { guidesView.alpha = it }
+                .animateTo(1f, response = 0.35f, damping = 0.85f)
+        } else {
+            guidesView.visibility = View.GONE
+            guidesView.alpha = 1f
+        }
         guidesBtn.text = if (guidesOn) "Guides" else "Guides off"
         glView.requestRender()
     }
@@ -877,7 +977,18 @@ class MainActivity : AppCompatActivity() {
             seekTransport.progress = (pos * 1000 / dur).toInt().coerceIn(0, 1000)
         }
         timeLabel.text = "${FormatUtils.formatTime(pos)} / ${FormatUtils.formatTime(dur)}"
-        playPauseBtn.text = if (p.isPlaying()) "Pause" else "Play"
+        val playing = p.isPlaying()
+        playPauseBtn.text = if (playing) "‖  Pause" else "▶  Play"
+        if (playStyledPlaying != playing) {
+            playStyledPlaying = playing
+            playPauseBtn.background = Ui.glassBg(
+                if (playing) UiColors.panelLight else UiColors.accent,
+                if (playing) UiColors.stroke else null, 12f, this
+            )
+            playPauseBtn.setTextColor(
+                if (playing) UiColors.textHi else android.graphics.Color.rgb(6, 12, 20)
+            )
+        }
     }
 
     // ----------------------------------------------------------------- import
@@ -1430,6 +1541,72 @@ class MainActivity : AppCompatActivity() {
         col.addView(row)
         dialog = AlertDialog.Builder(this).setView(col).setCancelable(true).create()
         dialog.show()
+    }
+
+    // ------------------------------------------------- crash resilience
+    /**
+     * Records the last crash (if any) to a readable file and keeps the
+     * previous handler in charge of the actual crash dialog. The report is
+     * attached when the user taps "Share diagnostics" in the Lens tab —
+     * this is how field crashes get fixed without a debugger attached.
+     */
+    private fun installCrashReporter() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val text = crashReportText(throwable)
+                val dir = File(getExternalFilesDir(null) ?: filesDir, "crashes")
+                    .apply { mkdirs() }
+                File(dir, "last_crash.txt").writeText(text)
+                runCatching { File(cacheDir, "last_crash.txt").writeText(text) }
+                android.util.Log.e("CrashReporter", text)
+            } catch (_: Throwable) {
+                // Never throw from inside the crash handler itself.
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun crashReportText(throwable: Throwable): String = buildString {
+        append("Unanamorphic crash report\n")
+        append("Time: ${java.util.Date()}\n")
+        append("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · API ${android.os.Build.VERSION.SDK_INT}\n")
+        append("Native core: available=${NativeBridge.isAvailable} (${NativeBridge.version()})\n")
+        append("--- stack trace ---\n")
+        append(throwable.stackTraceToString())
+    }
+
+    private fun lastCrashFile(): File? {
+        val external = getExternalFilesDir(null)?.let { File(it, "crashes/last_crash.txt") }
+        if (external != null && external.exists()) return external
+        val cached = File(cacheDir, "last_crash.txt")
+        return if (cached.exists()) cached else null
+    }
+
+    private fun shareDiagnostics() {
+        val crash = lastCrashFile()?.let { runCatching { it.readText() }.getOrNull() }
+        val (dw, dh) = currentDisplayDims()
+        val text = buildString {
+            append("Unanamorphic diagnostics\n")
+            append("Version: 1.1.0\n")
+            append("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android API ${android.os.Build.VERSION.SDK_INT}\n")
+            append("Native C++ core: available=${NativeBridge.isAvailable} (${NativeBridge.version()})\n")
+            append("Loaded media: $current · display ${dw}x$dh\n")
+            append("Lens: squeeze=${params.squeeze} mode=${params.squeezeMode} target=${params.targetAspect}\n")
+            if (crash.isNullOrBlank()) {
+                append("\nNo crash has been recorded on this device.\n")
+            } else {
+                append("\n--- LAST CRASH ---\n")
+                append(crash.take(6000))
+            }
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Unanamorphic diagnostics")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "Share diagnostics")) }
+            .onFailure { toast("No app available to share to") }
     }
 
     private fun shareUri(uri: Uri, mime: String) {
