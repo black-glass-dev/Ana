@@ -97,14 +97,14 @@ object MediaProbe {
         try {
             val retriever = MediaMetadataRetriever()
             retriever.setDataSource(context, uri)
-            val w = retriever.extractMetadata(METADATA_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            val h = retriever.extractMetadata(METADATA_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             if (w > 0 && h > 0) {
-                val rotRaw = retriever.extractMetadata(METADATA_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                val rotRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                 val rotation = ((rotRaw % 360) + 360) % 360
                 val swapped = rotation == 90 || rotation == 270
-                val duration = retriever.extractMetadata(METADATA_DURATION)?.toLongOrNull() ?: 0L
-                val bitrate = retriever.extractMetadata(METADATA_BITRATE)?.toLongOrNull() ?: 0L
+                val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
                 retriever.release()
                 return MediaProbeInfo(
                     isVideo = true,
@@ -150,7 +150,7 @@ object MediaProbe {
     private fun durationViaRetriever(context: Context, uri: Uri): Long = try {
         val r = MediaMetadataRetriever()
         r.setDataSource(context, uri)
-        val d = r.extractMetadata(METADATA_DURATION)?.toLongOrNull() ?: 0L
+        val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
         r.release()
         d
     } catch (t: Throwable) {
@@ -189,10 +189,4 @@ object MediaProbe {
         }
     }
 
-    // MetadataRetriever keys (value mirrors MediaMetadataRetriever constants).
-    private const val METADATA_VIDEO_WIDTH = "video_width"
-    private const val METADATA_VIDEO_HEIGHT = "video_height"
-    private const val METADATA_VIDEO_ROTATION = "rotation"
-    private const val METADATA_DURATION = "duration"
-    private const val METADATA_BITRATE = "bitrate"
 }
