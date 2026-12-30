@@ -36,9 +36,17 @@ object MediaProbe {
         val mime = context.contentResolver.getType(uri) ?: ""
 
         // ---- Video path: MediaExtractor gives track-accurate metadata. ----
+        var extractorPfd: android.os.ParcelFileDescriptor? = null
         try {
             val extractor = MediaExtractor()
-            extractor.setDataSource(context, uri)
+            if (uri.scheme == "file") {
+                extractor.setDataSource(uri.path ?: "")
+            } else {
+                extractorPfd = context.contentResolver.openFileDescriptor(uri, "r")
+                val fd = extractorPfd?.fileDescriptor
+                    ?: throw IllegalStateException("Could not open media file descriptor.")
+                extractor.setDataSource(fd)
+            }
             var videoFormat: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
                 val f = extractor.getTrackFormat(i)
@@ -62,6 +70,7 @@ object MediaProbe {
                     videoFormat.getInteger(MediaFormat.KEY_BIT_RATE).toLong()
                 } else 0L
                 extractor.release()
+                extractorPfd?.close()
                 return MediaProbeInfo(
                     isVideo = true,
                     mime = mime.ifBlank { videoFormat.getString(MediaFormat.KEY_MIME) ?: "video/*" },
@@ -78,7 +87,9 @@ object MediaProbe {
                 )
             }
             extractor.release()
+            extractorPfd?.close()
         } catch (t: Throwable) {
+            extractorPfd?.close()
             // fall through to retriever / image probing
         }
 

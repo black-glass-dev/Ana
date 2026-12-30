@@ -78,8 +78,6 @@ object VideoExporter {
 
     private enum class AudioMode { NONE, COPY, TRANSCODE }
 
-    /** MediaExtractor sync-frame flag bit (sampleFlags). */
-    private const val SAMPLE_FLAG_SYNC_FRAME = 2
 
     // ------------------------------------------------------------ Mode L
 
@@ -183,7 +181,7 @@ object VideoExporter {
                     this.offset = 0
                     this.size = size
                     this.presentationTimeUs = outPts
-                    this.flags = if (extractor.sampleFlags and SAMPLE_FLAG_SYNC_FRAME != 0)
+                    this.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
                         MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 }
                 muxer!!.writeSampleData(trackIndex[bestTrack], buffer, sampleInfo)
@@ -560,7 +558,7 @@ object VideoExporter {
                             if (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                                 dec.releaseOutputBuffer(outIdx, false)
                                 videoDecoderEos = true
-                                runCatching { encoder.signalEndOfInput() }
+                                runCatching { encoder.signalEndOfInputStream() }
                             } else {
                                 val latch = CountDownLatch(1)
                                 frameLatch.set(latch)
@@ -604,7 +602,7 @@ object VideoExporter {
                         val outPts = max(pts, lastAudioOutPtsUs + 1)
                         lastAudioOutPtsUs = outPts
                         val flags = if (audioExtractor.sampleFlags and
-                            SAMPLE_FLAG_SYNC_FRAME != 0
+                            MediaExtractor.SAMPLE_FLAG_SYNC != 0
                         ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                         aInfo.set(0, size, outPts, flags)
                         runCatching { mux.writeSampleData(audioMuxTrack, buf, aInfo) }
@@ -644,7 +642,7 @@ object VideoExporter {
                                 val buf = aDec.getOutputBuffer(aOut)!!
                                 if (audDecInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                                     audioDecoderEos = true
-                                    runCatching { aEnc.signalEndOfInput() }
+                                    runCatching { aEnc.signalEndOfInputStream() }
                                 } else if (audDecInfo.size > 0) {
                                     val chunk = ByteBuffer.allocate(audDecInfo.size)
                                     val dup = buf.duplicate()
