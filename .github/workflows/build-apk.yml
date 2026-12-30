@@ -46,6 +46,15 @@ jobs:
       - name: Make wrapper executable
         run: chmod +x gradlew
 
+
+      - name: Diagnostic — check SDK API surface
+        run: |
+          JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          javap -classpath "$JAR" android.media.MediaCodec 2>/dev/null | grep -i signal | while IFS= read -r l; do echo "::error::DIAG MediaCodec: $l"; done
+          javap -classpath "$JAR" android.opengl.EGL14 2>/dev/null | grep -i present | while IFS= read -r l; do echo "::error::DIAG EGL14: $l"; done
+          javap -classpath "$JAR" android.media.MediaExtractor 2>/dev/null | grep -i SAMPLE | while IFS= read -r l; do echo "::error::DIAG Extractor: $l"; done
+          echo "diagnostics done"
+
       # Gradle output is mirrored into ::error:: annotations on failure so the
       # exact compiler errors are readable via the Checks API (the raw log
       # host is not reachable from every network).

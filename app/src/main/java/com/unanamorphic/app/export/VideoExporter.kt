@@ -78,6 +78,9 @@ object VideoExporter {
 
     private enum class AudioMode { NONE, COPY, TRANSCODE }
 
+    /** MediaExtractor sync-frame flag bit (sampleFlags). */
+    private const val SAMPLE_FLAG_SYNC_FRAME = 2
+
     // ------------------------------------------------------------ Mode L
 
     fun exportRemux(
@@ -180,7 +183,7 @@ object VideoExporter {
                     this.offset = 0
                     this.size = size
                     this.presentationTimeUs = outPts
-                    this.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC_FRAME != 0)
+                    this.flags = if (extractor.sampleFlags and SAMPLE_FLAG_SYNC_FRAME != 0)
                         MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 }
                 muxer!!.writeSampleData(trackIndex[bestTrack], buffer, sampleInfo)
@@ -476,6 +479,7 @@ object VideoExporter {
             audioEncoder?.start()
 
             muxer = MediaMuxer(temp.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val mux: MediaMuxer = muxer ?: error("muxer missing")
             if (audioMode == AudioMode.COPY && audioFormat != null) {
                 audioMuxTrack = mux.addTrack(audioFormat)
                 audioIncluded = true
@@ -576,12 +580,8 @@ object VideoExporter {
                                         rotation = rotation,
                                         timeSec = decInfo.presentationTimeUs / 1_000_000f
                                     )
-                                    runCatching {
-                                        EGL14.eglPresentationTimeANDROID(
-                                            eglDisplay, eglSurface,
-                                            decInfo.presentationTimeUs * 1000L
-                                        )
-                                    }
+                                    // PTS: encoder stamps surface frames; the drain
+                                    // loop enforces monotonic muxer timestamps.
                                     EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                                 }
                             }
@@ -604,7 +604,7 @@ object VideoExporter {
                         val outPts = max(pts, lastAudioOutPtsUs + 1)
                         lastAudioOutPtsUs = outPts
                         val flags = if (audioExtractor.sampleFlags and
-                            MediaExtractor.SAMPLE_FLAG_SYNC_FRAME != 0
+                            SAMPLE_FLAG_SYNC_FRAME != 0
                         ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                         aInfo.set(0, size, outPts, flags)
                         runCatching { mux.writeSampleData(audioMuxTrack, buf, aInfo) }
