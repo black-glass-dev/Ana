@@ -57,7 +57,7 @@ jobs:
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             echo "### Gradle failure (unit tests) — error lines" >> "$GITHUB_STEP_SUMMARY"
-            grep -nE "(^e: |error:|FAILURE|What went wrong|Could not|Exception|Caused by)" /tmp/gradle.log | head -80 | while IFS= read -r line; do
+            grep -nE "(^e: |error:|FAILURE|What went wrong|Could not|Exception|Caused by|FAILED|AssertionError)" /tmp/gradle.log | head -80 | while IFS= read -r line; do
               echo "::error::$line"
               echo "$line" >> "$GITHUB_STEP_SUMMARY"
             done
