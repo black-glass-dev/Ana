@@ -1,0 +1,1577 @@
+package com.unanamorphic.app
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.media.MediaCodecList
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.view.Gravity
+import android.view.View
+import android.view.ViewOutlineProvider
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import com.unanamorphic.app.export.CodecPreference
+import com.unanamorphic.app.export.ExportQuality
+import com.unanamorphic.app.export.ImageExporter
+import com.unanamorphic.app.export.ImageFormat
+import com.unanamorphic.app.export.VideoExporter
+import com.unanamorphic.app.model.LensParams
+import com.unanamorphic.app.model.LensPreset
+import com.unanamorphic.app.model.ParamSpec
+import com.unanamorphic.app.model.ParamSpecs
+import com.unanamorphic.app.model.Presets
+import com.unanamorphic.app.native.NativeBridge
+import com.unanamorphic.app.render.PreviewController
+import com.unanamorphic.app.ui.GuidesView
+import com.unanamorphic.app.ui.SliderRow
+import com.unanamorphic.app.ui.Ui
+import com.unanamorphic.app.ui.UiColors
+import com.unanamorphic.app.util.FilePublish
+import com.unanamorphic.app.util.FormatUtils
+import com.unanamorphic.app.util.MediaProbe
+import com.unanamorphic.app.util.MediaProbeInfo
+import com.unanamorphic.app.util.TestPattern
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.max
+
+/**
+ * Unanamorphic — anamorphic lens player, simulator and exporter.
+ * Single-activity UI built programmatically (no layout XML to drift out of
+ * sync with the Kotlin); see docs/ARCHITECTURE.md.
+ */
+class MainActivity : AppCompatActivity() {
+
+    // ---------------------------------------------------------------- state
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val exportCancelled = AtomicBoolean(false)
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private var preview: PreviewController? = null
+    private lateinit var glView: android.opengl.GLSurfaceView
+    private lateinit var guidesView: GuidesView
+    private lateinit var playerBox: FrameLayout
+    private lateinit var emptyOverlay: LinearLayout
+    private lateinit var loadingOverlay: LinearLayout
+    private lateinit var loadingLabel: TextView
+    private lateinit var transportRow: LinearLayout
+    private lateinit var playPauseBtn: TextView
+    private lateinit var seekTransport: SeekBar
+    private lateinit var timeLabel: TextView
+    private lateinit var mediaInfoLabel: TextView
+    private lateinit var presetNameLabel: TextView
+    private lateinit var guidesBtn: TextView
+
+    private var params: LensParams = LensParams()
+    private var current: CurrentMedia = CurrentMedia.None
+    private var selectedPresetName: String? = null
+    private val customPresets = mutableListOf<LensPreset>()
+    private val sliderRows = HashMap<String, SliderRow>()
+    private var squeezeRow: SliderRow? = null
+    private var targetRow: SliderRow? = null
+    private var modeSeg: SegControl? = null
+    private val tabPanels = LinkedHashMap<String, View>()
+    private val tabPills = LinkedHashMap<String, TextView>()
+    private val presetChips = HashMap<String, TextView>()
+    private val targetChips = HashMap<String, TextView>()
+    private var squeezeChips = HashMap<TextView, Float>()
+    private var guidesOn = true
+    private var scrubbing = false
+    private lateinit var presetGrid: LinearLayout
+
+    private sealed class CurrentMedia {
+        object None : CurrentMedia()
+        data class Video(val file: File, val info: MediaProbeInfo) : CurrentMedia()
+        data class Image(
+            val file: File?,
+            val info: MediaProbeInfo,
+            val pattern: Bitmap? = null
+        ) : CurrentMedia()
+    }
+
+    private val videoPicker = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> uri?.let { importVideo(it) } }
+    private val imagePicker = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> uri?.let { importImage(it) } }
+
+    private val transportTicker = object : Runnable {
+        override fun run() {
+            updateTransport()
+            if (!isFinishing && !isDestroyed) mainHandler.postDelayed(this, 250L)
+        }
+    }
+
+    // ------------------------------------------------------------- lifecycle
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        loadPrefs()
+        setContentView(buildUi())
+        preview = PreviewController(this, glView, object : PreviewController.Listener {
+            override fun onPrepared(durationMs: Long) {
+                runOnUiThread {
+                    seekTransport.max = 1000
+                    updateTransport()
+                }
+            }
+            override fun onError(message: String) {
+                runOnUiThread { toast(message) }
+            }
+            override fun onPositionHint() {
+                runOnUiThread { updateTransport() }
+            }
+        })
+        applyParams(params, refreshControls = true)
+        updateGuides()
+        mainHandler.post(transportTicker)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        savePrefs()
+        preview?.pause()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(transportTicker)
+        preview?.releasePlayer()
+        executor.shutdownNow()
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------- UI
+    private fun buildUi(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(UiColors.ink)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Toolbar
+        val toolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                Ui.dp(this@MainActivity, 14f), Ui.dp(this@MainActivity, 10f),
+                Ui.dp(this@MainActivity, 14f), Ui.dp(this@MainActivity, 8f)
+            )
+        }
+        val logoBadge = TextView(this).apply {
+            text = "U"
+            textSize = 17f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(UiColors.accent)
+            background = Ui.glassBg(UiColors.panelLight, UiColors.accent, 12f, this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(
+                Ui.dp(this@MainActivity, 38f), Ui.dp(this@MainActivity, 38f)
+            )
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = Ui.dp(this@MainActivity, 10f) }
+        }
+        titleCol.addView(
+            Ui.label(this, "UNANAMORPHIC", 15f, UiColors.textHi, bold = true).apply {
+                letterSpacing = 0.22f
+            }
+        )
+        titleCol.addView(
+            Ui.label(this, getString(R.string.app_tagline), 11f, UiColors.textMid)
+        )
+        val engineBadge = Ui.label(
+            this,
+            if (NativeBridge.isAvailable) "C++ NDK" else "Kotlin",
+            10f, UiColors.amber, bold = true
+        ).apply {
+            background = Ui.glassBg(UiColors.panelLight, UiColors.stroke, 16f, this@MainActivity)
+            setPadding(Ui.dp(this@MainActivity, 8f), Ui.dp(this@MainActivity, 4f),
+                Ui.dp(this@MainActivity, 8f), Ui.dp(this@MainActivity, 4f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = Ui.dp(this@MainActivity, 8f) }
+        }
+        toolbar.addView(logoBadge)
+        toolbar.addView(titleCol)
+        toolbar.addView(engineBadge)
+        toolbar.addView(Ui.ghostButton(this, "Import") { showImportChooser() })
+        root.addView(toolbar)
+
+        // Player box
+        playerBox = FrameLayout(this).apply {
+            background = Ui.glassBg(UiColors.panel, UiColors.stroke, 14f, this@MainActivity)
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                Ui.dp(this@MainActivity, 240f)
+            ).apply {
+                marginStart = Ui.dp(this@MainActivity, 12f)
+                marginEnd = Ui.dp(this@MainActivity, 12f)
+                topMargin = Ui.dp(this@MainActivity, 4f)
+            }
+        }
+        glView = android.opengl.GLSurfaceView(this)
+        playerBox.addView(
+            glView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        guidesView = GuidesView(this)
+        playerBox.addView(
+            guidesView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        emptyOverlay = buildEmptyOverlay()
+        playerBox.addView(
+            emptyOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        loadingOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setBackgroundColor(0xCC080A0F.toInt())
+        }
+        loadingLabel = Ui.label(this, "Importing…", 13f, UiColors.textHi, bold = true)
+        loadingOverlay.addView(loadingLabel)
+        loadingOverlay.addView(ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                Ui.dp(this@MainActivity, 44f), Ui.dp(this@MainActivity, 44f)
+            )
+        })
+        playerBox.addView(
+            loadingOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addView(playerBox)
+
+        playerBox.viewTreeObserver.addOnGlobalLayoutListener {
+            adjustPlayerHeight()
+        }
+
+        // Media info + transport
+        mediaInfoLabel = Ui.label(this, "No media loaded", 11f, UiColors.textLow).apply {
+            setPadding(Ui.dp(this@MainActivity, 16f), Ui.dp(this@MainActivity, 6f), 0, 0)
+            letterSpacing = 0.06f
+        }
+        root.addView(mediaInfoLabel)
+
+        transportRow = buildTransportRow()
+        root.addView(transportRow)
+
+        // Tabs
+        val tabsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val tabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 8f),
+                Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 8f))
+        }
+        val tabNames = listOf("Lens", "Geometry", "Flares", "Bokeh", "Optics", "Colour")
+        val tabKeys = listOf("lens", "geometry", "flares", "bokeh", "optics", "colour")
+        for ((name, key) in tabNames.zip(tabKeys)) {
+            val pill = Ui.pill(this, name) { selectTab(key) }
+            pill.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = Ui.dp(this@MainActivity, 8f) }
+            tabPills[key] = pill
+            tabsRow.addView(pill)
+        }
+        tabsScroll.addView(tabsRow)
+        root.addView(tabsScroll)
+
+        // Panels in a scroll area
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            setBackgroundColor(UiColors.ink)
+        }
+        val scrollContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                Ui.dp(this@MainActivity, 16f), Ui.dp(this@MainActivity, 2f),
+                Ui.dp(this@MainActivity, 16f), Ui.dp(this@MainActivity, 24f)
+            )
+        }
+        buildLensPanel(scrollContent)
+        buildGroupPanel(scrollContent, ParamSpecs.GROUP_GEOMETRY, "geometry",
+            "Cylindrical glass is never uniform: the squeeze changes toward the edges and with focus distance (mumps), and wide anamorphics bow straight lines.")
+        buildFlaresPanel(scrollContent)
+        buildGroupPanel(scrollContent, ParamSpecs.GROUP_BOKEH, "bokeh",
+            "Simulated from the image itself (no depth data): bright out-of-focus areas spread into vertical ovals, like real front-element anamorphic glass.")
+        buildGroupPanel(scrollContent, ParamSpecs.GROUP_OPTICS, "optics", null)
+        buildColourPanel(scrollContent)
+        scroll.addView(scrollContent)
+        root.addView(scroll)
+
+        // Bottom bar
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 10f),
+                Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 12f)
+            )
+            background = Ui.glassBg(UiColors.panel, null, 0f, this@MainActivity)
+        }
+        guidesBtn = Ui.ghostButton(this, "Guides") { toggleGuides() }
+        bottom.addView(guidesBtn)
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        bottom.addView(spacer)
+        bottom.addView(Ui.primaryButton(this, "EXPORT") { showExportDialog() })
+        root.addView(bottom)
+
+        selectTab("lens", fire = false)
+        return root
+    }
+
+    private fun buildEmptyOverlay(): LinearLayout {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 12f))
+        }
+        col.addView(Ui.label(this, "◉", 38f, UiColors.accent, bold = true).apply {
+            gravity = Gravity.CENTER
+        })
+        col.addView(Ui.label(this, "Import a video or photo", 16f, UiColors.textHi, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, Ui.dp(this@MainActivity, 4f), 0, 0)
+        })
+        col.addView(
+            Ui.label(
+                this,
+                "Squeezed anamorphic footage plays back de-squeezed. " +
+                    "Any footage can also be given the full lens look.",
+                12f, UiColors.textMid
+            ).apply {
+                gravity = Gravity.CENTER
+                setPadding(Ui.dp(this@MainActivity, 8f), Ui.dp(this@MainActivity, 4f),
+                    Ui.dp(this@MainActivity, 8f), Ui.dp(this@MainActivity, 10f))
+            }
+        )
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        row.addView(Ui.primaryButton(this, "Import media") { showImportChooser() })
+        val gap = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 10f), 1)
+        }
+        row.addView(gap)
+        row.addView(Ui.ghostButton(this, "Test chart") { loadTestPattern() })
+        col.addView(row)
+        return col
+    }
+
+    private fun buildTransportRow(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(
+                Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 2f),
+                Ui.dp(this@MainActivity, 12f), Ui.dp(this@MainActivity, 4f)
+            )
+        }
+        playPauseBtn = Ui.ghostButton(this, "Play") { togglePlay() }
+        row.addView(playPauseBtn)
+        row.addView(Ui.ghostButton(this, "−1f") {
+            val fm = frameMs()
+            preview?.stepFrame(-fm)
+            updateTransport()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = Ui.dp(this@MainActivity, 6f) }
+        })
+        row.addView(Ui.ghostButton(this, "+1f") {
+            val fm = frameMs()
+            preview?.stepFrame(fm)
+            updateTransport()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = Ui.dp(this@MainActivity, 6f) }
+        })
+        seekTransport = SeekBar(this).apply {
+            max = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(UiColors.accent)
+            thumbTintList = android.content.res.ColorStateList.valueOf(UiColors.accent)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = Ui.dp(this@MainActivity, 8f) }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(seekBar: SeekBar?) { scrubbing = true }
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    scrubbing = false
+                    val dur = preview?.durationMs() ?: 0L
+                    if (dur > 0) {
+                        preview?.seekTo((seekBar?.progress ?: 0) * dur / 1000L)
+                    }
+                }
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = Unit
+            })
+        }
+        row.addView(seekTransport)
+        timeLabel = Ui.label(this, "00:00 / 00:00", 11f, UiColors.textMid).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = Ui.dp(this@MainActivity, 8f) }
+        }
+        row.addView(timeLabel)
+        return row
+    }
+
+    // ---------------------------------------------------------------- panels
+    private fun buildLensPanel(parent: LinearLayout) {
+        val panel = panel(parent, "lens")
+        panel.addView(Ui.sectionTitle(this, "Virtual glass — presets"))
+        presetNameLabel = Ui.label(this, "Custom", 12f, UiColors.amber, bold = true)
+        panel.addView(presetNameLabel)
+        presetGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(presetGrid)
+        rebuildPresetGrid()
+
+        panel.addView(Ui.sectionTitle(this, "Squeeze"))
+        val squeezeSpec = ParamSpec(
+            "squeeze", "Squeeze factor", ParamSpecs.GROUP_GEOMETRY, 1.0f, 2.2f,
+            "Real lenses: 1.33× · 1.5× · 1.6× · 1.8× · 2×"
+        ) { "%.2f×".format(it) }
+        squeezeRow = SliderRow(this, squeezeSpec, params.squeeze) { v ->
+            onParamChanged("squeeze", v)
+        }
+        panel.addView(squeezeRow!!)
+        // quick chips
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 2f), 0, Ui.dp(this@MainActivity, 8f))
+        }
+        squeezeChips = HashMap()
+        for (v in listOf(1.33f, 1.5f, 1.6f, 1.8f, 2.0f)) {
+            val chip = Ui.pill(this, "%.2f×".format(v)) {
+                applyParams(params.with("squeeze", v), refreshControls = true)
+                selectedPresetName = null
+                refreshPresetChips()
+            }
+            chip.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+            squeezeChips[chip] = v
+            chipRow.addView(chip)
+        }
+        panel.addView(chipRow)
+
+        panel.addView(Ui.hintText(this, "Lens direction"))
+        modeSeg = SegControl(this, listOf("De-squeeze · widen", "Squeeze · narrow")) { idx ->
+            params = params.copy(squeezeMode = idx).validated()
+            preview?.params = params
+            savePrefs()
+            updateGuides()
+            adjustPlayerHeight()
+            presetNameLabel.text = "Custom"
+        }
+        panel.addView(modeSeg!!)
+
+        panel.addView(Ui.sectionTitle(this, "Framing"))
+        val targetOptions = listOf(
+            "Auto" to 0f, "Scope 2.39" to 2.39f, "Ultra 2.76" to 2.76f,
+            "1.85" to 1.85f, "16:9" to 1.7778f
+        )
+        val targetScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val targetRowView = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((label, aspect) in targetOptions) {
+            val chip = Ui.pill(this, label) {
+                applyParams(params.with("targetAspect", aspect), refreshControls = true)
+                selectedPresetName = null
+                refreshPresetChips()
+            }
+            chip.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+            targetChips[label] = chip
+            chip.tag = aspect
+            targetRowView.addView(chip)
+        }
+        targetScroll.addView(targetRowView)
+        panel.addView(targetScroll)
+
+        val targetSpec = ParamSpec(
+            "targetAspect", "Custom framing", ParamSpecs.GROUP_GEOMETRY, 1.0f, 3.2f,
+            "Frame the de-squeezed image to this aspect (covers/crops)"
+        ) { "%.2f:1".format(it) }
+        targetRow = SliderRow(
+            this, targetSpec, if (params.targetAspect > 0f) params.targetAspect else 2.39f
+        ) { v ->
+            onParamChanged("targetAspect", v)
+        }
+        panel.addView(targetRow!!)
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 10f), 0, Ui.dp(this@MainActivity, 4f))
+        }
+        actions.addView(Ui.ghostButton(this, "Save as preset") { promptSavePreset() })
+        val gap = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        }
+        actions.addView(gap)
+        actions.addView(Ui.ghostButton(this, "Reset lens") {
+            selectedPresetName = null
+            applyParams(LensParams(), refreshControls = true)
+            refreshPresetChips()
+            toast("Lens reset to defaults")
+        })
+        panel.addView(actions)
+
+        val engineInfo = Ui.hintText(
+            this,
+            "Engine: OpenGL ES shader (shared by preview + export) · " +
+                "C++17/NDK core (${NativeBridge.version()}) · Hardware MediaCodec"
+        )
+        panel.addView(engineInfo)
+    }
+
+    private fun buildGroupPanel(
+        parent: LinearLayout, group: String, key: String, note: String?
+    ) {
+        val panel = panel(parent, key)
+        panel.addView(Ui.sectionTitle(this, group))
+        if (note != null) panel.addView(Ui.hintText(this, note))
+        for (spec in ParamSpecs.byGroup(group)) {
+            val row = SliderRow(this, spec, params.get(spec.key)) { v ->
+                onParamChanged(spec.key, v)
+            }
+            sliderRows[spec.key] = row
+            panel.addView(row)
+        }
+    }
+
+    private fun buildFlaresPanel(parent: LinearLayout) {
+        buildGroupPanel(parent, ParamSpecs.GROUP_FLARES, "flares", null)
+        val panel = tabPanels["flares"] as LinearLayout
+        panel.addView(Ui.sectionTitle(this, "Flare character"))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chips = listOf(
+            Triple("Classic blue", 215f, 0.85f),
+            Triple("Amber", 35f, 0.80f),
+            Triple("Silver white", 215f, 0.0f)
+        )
+        for ((label, hue, sat) in chips) {
+            row.addView(Ui.pill(this, label) {
+                params = params.copy(flareHue = hue, flareSaturation = sat).validated()
+                preview?.params = params
+                savePrefs()
+                sliderRows["flareHue"]?.setValue(hue)
+                sliderRows["flareSaturation"]?.setValue(sat)
+                selectedPresetName = null
+                refreshPresetChips()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+            })
+        }
+        panel.addView(row)
+        panel.addView(
+            Ui.hintText(
+                this,
+                "Streaks form only on sources brighter than the threshold — point the lens at practicals, headlights or the sun."
+            )
+        )
+    }
+
+    private fun buildColourPanel(parent: LinearLayout) {
+        buildGroupPanel(parent, ParamSpecs.GROUP_COLOR, "colour", null)
+        val panel = tabPanels["colour"] as LinearLayout
+        panel.addView(Ui.sectionTitle(this, "Coating character"))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chips = listOf(
+            Triple("Blue coating", 220f, 0.30f),
+            Triple("Amber coating", 35f, 0.45f),
+            Triple("Neutral", 220f, 0.0f)
+        )
+        for ((label, hue, amt) in chips) {
+            row.addView(Ui.pill(this, label) {
+                params = params.copy(tintHue = hue, coatingTint = amt).validated()
+                preview?.params = params
+                savePrefs()
+                sliderRows["tintHue"]?.setValue(hue)
+                sliderRows["coatingTint"]?.setValue(amt)
+                selectedPresetName = null
+                refreshPresetChips()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+            })
+        }
+        panel.addView(row)
+    }
+
+    private fun panel(parent: LinearLayout, key: String): LinearLayout {
+        val p = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        parent.addView(p)
+        tabPanels[key] = p
+        return p
+    }
+
+    private fun selectTab(key: String, fire: Boolean = true) {
+        for ((k, v) in tabPanels) v.visibility = if (k == key) View.VISIBLE else View.GONE
+        for ((k, pill) in tabPills) Ui.stylePill(pill, k == key, this)
+        if (fire) glView.requestRender()
+    }
+
+    // ---------------------------------------------------------------- presets
+    private fun rebuildPresetGrid() {
+        presetGrid.removeAllViews()
+        presetChips.clear()
+        val all = Presets.builtIns + customPresets
+        for (chunk in all.chunked(2)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, Ui.dp(this@MainActivity, 3f), 0, Ui.dp(this@MainActivity, 3f))
+            }
+            for (preset in chunk) {
+                val chip = Ui.pill(this, preset.name) { applyPreset(preset) }
+                chip.layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+                chip.maxLines = 1
+                chip.ellipsize = android.text.TextUtils.TruncateAt.END
+                if (customPresets.any { it.name == preset.name }) {
+                    chip.setOnLongClickListener {
+                        confirmDeletePreset(preset.name)
+                        true
+                    }
+                }
+                presetChips[preset.name] = chip
+                row.addView(chip)
+            }
+            if (chunk.size == 1) {
+                row.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                })
+            }
+            presetGrid.addView(row)
+        }
+        refreshPresetChips()
+    }
+
+    private fun refreshPresetChips() {
+        for ((name, chip) in presetChips) {
+            Ui.stylePill(chip, name == selectedPresetName, this)
+        }
+        presetNameLabel.text = selectedPresetName ?: "Custom"
+        // Squeeze quick chips reflect the current squeeze value.
+        for ((chip, v) in squeezeChips) {
+            Ui.stylePill(chip, abs(params.squeeze - v) < 0.005f, this)
+        }
+        refreshTargetChips()
+    }
+
+    private fun refreshTargetChips() {
+        for ((_, chip) in targetChips) {
+            val aspect = chip.tag as? Float ?: 0f
+            val sel = if (aspect == 0f) params.targetAspect == 0f
+            else abs(params.targetAspect - aspect) < 0.005f
+            Ui.stylePill(chip, sel, this)
+        }
+    }
+
+    private fun applyPreset(preset: LensPreset) {
+        selectedPresetName = preset.name
+        applyParams(preset.params, refreshControls = true)
+        refreshPresetChips()
+        toast("${preset.name} — ${preset.tagline}")
+    }
+
+    private fun confirmDeletePreset(name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete preset?")
+            .setMessage("\"$name\" will be removed from this device.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                customPresets.removeAll { it.name == name }
+                if (selectedPresetName == name) selectedPresetName = null
+                saveCustomPresets()
+                rebuildPresetGrid()
+                toast("Preset deleted")
+            }
+            .show()
+    }
+
+    private fun promptSavePreset() {
+        val input = EditText(this).apply {
+            hint = "Preset name"
+            isSingleLine = true
+            setPadding(Ui.dp(this@MainActivity, 16f), Ui.dp(this@MainActivity, 12f),
+                Ui.dp(this@MainActivity, 16f), Ui.dp(this@MainActivity, 12f))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Save current lens as preset")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isEmpty()) {
+                    toast("Give the preset a name first")
+                    return@setPositiveButton
+                }
+                customPresets.removeAll { it.name == name }
+                customPresets.add(LensPreset(name, "Custom", params))
+                selectedPresetName = name
+                saveCustomPresets()
+                rebuildPresetGrid()
+                toast("Saved \"$name\"")
+            }
+            .show()
+    }
+
+    // ------------------------------------------------------------- params flow
+    private fun onParamChanged(key: String, value: Float) {
+        params = params.with(key, value)
+        preview?.params = params
+        savePrefs()
+        selectedPresetName = null
+        refreshPresetChips()
+        updateGuides()
+        if (key == "targetAspect" || key == "squeeze") adjustPlayerHeight()
+        preview?.requestRedraw()
+    }
+
+    private fun applyParams(newParams: LensParams, refreshControls: Boolean) {
+        params = newParams.validated()
+        preview?.params = params
+        savePrefs()
+        if (refreshControls) {
+            for ((key, row) in sliderRows) row.setValue(params.get(key))
+            squeezeRow?.setValue(params.squeeze)
+            modeSeg?.select(params.squeezeMode, fire = false)
+            targetRow?.setValue(if (params.targetAspect > 0f) params.targetAspect else 2.39f)
+            refreshTargetChips()
+        }
+        updateGuides()
+        adjustPlayerHeight()
+        preview?.requestRedraw()
+    }
+
+    private fun currentDisplayDims(): Pair<Int, Int> = when (val c = current) {
+        is CurrentMedia.Video -> c.info.displayWidth to c.info.displayHeight
+        is CurrentMedia.Image -> c.info.displayWidth to c.info.displayHeight
+        else -> 16 to 9
+    }
+
+    private fun updateGuides() {
+        if (!::guidesView.isInitialized) return
+        val (w, h) = currentDisplayDims()
+        guidesView.displayAR = LensParams.displayAspect(w, h, params)
+    }
+
+    private fun adjustPlayerHeight() {
+        if (!::playerBox.isInitialized) return
+        val boxW = playerBox.width
+        if (boxW <= 0) return
+        val (w, h) = currentDisplayDims()
+        val ar = LensParams.displayAspect(w, h, params).coerceIn(1.1f, 2.9f)
+        val target = (boxW / ar).toInt().coerceIn(
+            Ui.dp(this, 130f), Ui.dp(this, 320f)
+        )
+        val lp = playerBox.layoutParams
+        if (abs(lp.height - target) > 2) {
+            lp.height = target
+            playerBox.layoutParams = lp
+        }
+    }
+
+    private fun toggleGuides() {
+        guidesOn = !guidesOn
+        guidesView.visibility = if (guidesOn) View.VISIBLE else View.GONE
+        guidesBtn.text = if (guidesOn) "Guides" else "Guides off"
+        glView.requestRender()
+    }
+
+    // -------------------------------------------------------------- transport
+    private fun frameMs(): Long {
+        val info = (current as? CurrentMedia.Video)?.info
+        val fps = info?.frameRate?.takeIf { it > 0 } ?: 30f
+        return max(1L, (1000f / fps).toLong())
+    }
+
+    private fun togglePlay() {
+        val p = preview ?: return
+        if (p.isPlaying()) p.pause() else p.play()
+        updateTransport()
+    }
+
+    private fun updateTransport() {
+        val p = preview ?: return
+        val isVideo = current is CurrentMedia.Video
+        transportRow.visibility = if (isVideo) View.VISIBLE else View.GONE
+        if (!isVideo) return
+        val dur = p.durationMs().takeIf { it > 0 }
+            ?: (current as CurrentMedia.Video).info.durationMs
+        val pos = p.currentPositionMs()
+        if (!scrubbing && dur > 0) {
+            seekTransport.progress = (pos * 1000 / dur).toInt().coerceIn(0, 1000)
+        }
+        timeLabel.text = "${FormatUtils.formatTime(pos)} / ${FormatUtils.formatTime(dur)}"
+        playPauseBtn.text = if (p.isPlaying()) "Pause" else "Play"
+    }
+
+    // ----------------------------------------------------------------- import
+    private fun showImportChooser() {
+        AlertDialog.Builder(this)
+            .setTitle("Import media")
+            .setItems(arrayOf("Video  (mp4 · mov · webm · mkv …)", "Photo  (jpg · png · heif …)", "Built-in test chart")) { _, which ->
+                when (which) {
+                    0 -> videoPicker.launch("video/*")
+                    1 -> imagePicker.launch("image/*")
+                    else -> loadTestPattern()
+                }
+            }
+            .show()
+    }
+
+    private fun importVideo(uri: Uri) {
+        showLoading("Importing video…\n(copied losslessly, original untouched)")
+        executor.execute {
+            try {
+                val info = MediaProbe.probe(this, uri)
+                require(info.isVideo) { "That file is not a readable video." }
+                val ext = extensionOf(info.displayName, "mp4")
+                val file = File(cacheDir, "import_video_${System.currentTimeMillis()}.$ext")
+                FilePublish.copyUriToFile(this, uri, file)
+                mainHandler.post {
+                    hideLoading()
+                    current = CurrentMedia.Video(file, info)
+                    onMediaLoaded(info)
+                    preview?.loadVideo(file, info.rotation, info.displayWidth, info.displayHeight)
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    hideLoading()
+                    toast("Import failed: ${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun importImage(uri: Uri) {
+        showLoading("Importing photo…")
+        executor.execute {
+            try {
+                val info = MediaProbe.probe(this, uri)
+                require(!info.isVideo) { "That file is a video — use Import video." }
+                val ext = extensionOf(info.displayName, "jpg")
+                val file = File(cacheDir, "import_image_${System.currentTimeMillis()}.$ext")
+                FilePublish.copyUriToFile(this, uri, file)
+                val bmp = decodePreviewBitmap(file)
+                mainHandler.post {
+                    hideLoading()
+                    current = CurrentMedia.Image(file, info)
+                    onMediaLoaded(info)
+                    preview?.loadImage(bmp)
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    hideLoading()
+                    toast("Import failed: ${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun loadTestPattern() {
+        showLoading("Building test chart…")
+        executor.execute {
+            val bmp = TestPattern.create()
+            val info = MediaProbeInfo(
+                isVideo = false, mime = "image/png",
+                storedWidth = bmp.width, storedHeight = bmp.height,
+                displayWidth = bmp.width, displayHeight = bmp.height,
+                rotation = 0, durationMs = 0, bitRateBps = 0,
+                frameRate = 0f, fileSizeBytes = 0, displayName = "Unanamorphic test chart"
+            )
+            mainHandler.post {
+                hideLoading()
+                current = CurrentMedia.Image(null, info, pattern = bmp)
+                onMediaLoaded(info)
+                preview?.loadImage(bmp)
+            }
+        }
+    }
+
+    private fun onMediaLoaded(info: MediaProbeInfo) {
+        emptyOverlay.visibility = View.GONE
+        val kind = if (info.isVideo) "VIDEO" else "PHOTO"
+        mediaInfoLabel.text = buildString {
+            append("$kind · ${info.displayName}\n")
+            append("${info.displayWidth}×${info.displayHeight}")
+            if (info.rotation != 0) append(" · rot ${info.rotation}°")
+            if (info.isVideo) {
+                append(" · ${FormatUtils.formatTime(info.durationMs)}")
+                append(" · ${"%.0f".format(info.frameRate)} fps")
+                append(" · ${FormatUtils.formatBitrate(info.bitRateBps)}")
+            }
+            append(" · ${FormatUtils.formatBytes(info.fileSizeBytes)}")
+        }
+        updateGuides()
+        adjustPlayerHeight()
+    }
+
+    private fun extensionOf(name: String, fallback: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+            .filter { it.isLetterOrDigit() }.take(5)
+        return ext.ifEmpty { fallback }
+    }
+
+    private fun decodePreviewBitmap(file: File): Bitmap {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        FileInputStream(file).use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (max(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = FileInputStream(file).use { BitmapFactory.decodeStream(it, null, opts) }
+            ?: throw IllegalStateException("Could not decode this image.")
+        return applyExifRotation(bmp, file)
+    }
+
+    private fun decodeFullBitmap(file: File): Bitmap {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        FileInputStream(file).use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        // Cap total pixels (~32 MP) + longest edge (8192) for memory safety.
+        while (true) {
+            val w = bounds.outWidth / sample
+            val h = bounds.outHeight / sample
+            if (w.toLong() * h.toLong() <= 32_000_000L &&
+                max(w, h) <= 8192
+            ) break
+            sample *= 2
+            if (sample > 64) break
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = FileInputStream(file).use { BitmapFactory.decodeStream(it, null, opts) }
+            ?: throw IllegalStateException("Could not decode this image.")
+        return applyExifRotation(bmp, file)
+    }
+
+    private fun applyExifRotation(bmp: Bitmap, file: File): Bitmap {
+        val degrees = try {
+            val exif = ExifInterface(FileInputStream(file))
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (t: Throwable) {
+            0
+        }
+        if (degrees == 0) return bmp
+        val rotated = Bitmap.createBitmap(
+            bmp, 0, 0, bmp.width, bmp.height,
+            Matrix().apply { postRotate(degrees.toFloat()) }, true
+        )
+        if (rotated !== bmp) bmp.recycle()
+        return rotated
+    }
+
+    // ----------------------------------------------------------------- export
+    private fun showExportDialog() {
+        val media = current
+        if (media is CurrentMedia.None) {
+            toast("Import a video or a photo first")
+            return
+        }
+        val isVideo = media is CurrentMedia.Video
+        val info = when (media) {
+            is CurrentMedia.Video -> media.info
+            is CurrentMedia.Image -> media.info
+            else -> return
+        }
+
+        var modeRendered = true
+        var quality = ExportQuality.HIGH
+        var codec = CodecPreference.H264
+        var imageFormat = ImageFormat.PNG
+        val hasHevc = hasHevcEncoder()
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 8f),
+                Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 4f)
+            )
+        }
+        col.addView(Ui.label(this, "Export", 18f, UiColors.textHi, bold = true))
+        col.addView(
+            Ui.hintText(
+                this,
+                "${if (isVideo) "Video" else "Photo"} · ${info.displayName}\n" +
+                    "${info.displayWidth}×${info.displayHeight}" +
+                    if (isVideo) " · ${FormatUtils.formatTime(info.durationMs)} · source ${FormatUtils.formatBitrate(info.bitRateBps)}" else ""
+            )
+        )
+
+        val renderedOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val qualityRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val codecRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val formatRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        fun pillRow(
+            parent: LinearLayout, labels: List<String>, initial: Int,
+            onPick: (Int) -> Unit
+        ): MutableList<TextView> {
+            val chips = mutableListOf<TextView>()
+            labels.forEachIndexed { idx, label ->
+                val chip = Ui.pill(this@MainActivity, label) {
+                    chips.forEachIndexed { j, c -> Ui.stylePill(c, j == idx, this@MainActivity) }
+                    onPick(idx)
+                }
+                chip.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+                chips.add(chip)
+                parent.addView(chip)
+            }
+            chips.forEachIndexed { j, c -> Ui.stylePill(c, j == initial, this@MainActivity) }
+            return chips
+        }
+
+        val outputLabel = Ui.label(this, "", 12f, UiColors.accent, bold = true).apply {
+            setPadding(0, Ui.dp(this@MainActivity, 12f), 0, 0)
+        }
+        col.addView(outputLabel)
+        val noteLabel = Ui.hintText(this, "")
+        col.addView(noteLabel)
+
+        fun refreshOutput() {
+            if (isVideo) {
+                if (modeRendered) {
+                    val cap = if (codec == CodecPreference.HEVC) 7680 else 4096
+                    val (ow, oh) = NativeBridge.computeOutputSize(
+                        info.displayWidth, info.displayHeight, params, cap, cap
+                    )
+                    val ratio = (ow.toDouble() * oh) /
+                        (info.displayWidth.toDouble() * info.displayHeight).coerceAtLeast(1.0)
+                    val scaled = NativeBridge.scaledBitrate(info.bitRateBps, ratio, quality.factor)
+                    val floor = (ow.toDouble() * oh * info.frameRate.coerceAtLeast(1f) *
+                        quality.bitsPerPixelFloor).toLong()
+                    val bitrate = max(scaled, floor).coerceIn(512_000L, 120_000_000L)
+                    val sizeEst = bitrate * info.durationMs / 8000L
+                    outputLabel.text = "→ ${ow}×${oh} · ${"%.0f".format(info.frameRate)} fps · " +
+                        "${FormatUtils.formatBitrate(bitrate)} · ≈${FormatUtils.formatBytes(sizeEst)}"
+                    noteLabel.text = "Lens pixels are rendered, then hardware-encoded. " +
+                        "Audio is copied untouched when it's AAC."
+                } else {
+                    outputLabel.text = "→ ${info.storedWidth}×${info.storedHeight} · stream copy"
+                    noteLabel.text = "Bit-identical streams — zero quality loss, no re-encode. " +
+                        "Original geometry/codec preserved; lens effects are NOT baked in."
+                }
+            } else {
+                val (ow, oh) = NativeBridge.computeOutputSize(
+                    info.displayWidth, info.displayHeight, params
+                )
+                outputLabel.text = "→ ${ow}×${oh} · ${imageFormat.label}"
+                noteLabel.text = if (imageFormat == ImageFormat.PNG) {
+                    "PNG stores every pixel losslessly."
+                } else {
+                    "JPEG at quality 100 (visually lossless, much smaller than PNG)."
+                }
+            }
+        }
+
+        if (isVideo) {
+            col.addView(Ui.sectionTitle(this, "Mode"))
+            val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            col.addView(modeRow)
+            lateinit var modeChips: MutableList<TextView>
+            modeChips = pillRow(modeRow, listOf("Rendered · bake lens", "Lossless copy"), 0) { idx ->
+                modeRendered = idx == 0
+                renderedOptions.visibility = if (modeRendered) View.VISIBLE else View.GONE
+                refreshOutput()
+            }
+
+            renderedOptions.addView(Ui.sectionTitle(this, "Quality"))
+            pillRow(
+                qualityRow,
+                ExportQuality.values().map { it.label },
+                ExportQuality.values().indexOf(quality)
+            ) { idx ->
+                quality = ExportQuality.values()[idx]
+                refreshOutput()
+            }
+            renderedOptions.addView(qualityRow)
+            renderedOptions.addView(Ui.sectionTitle(this, "Codec"))
+            val codecLabels = listOf(
+                CodecPreference.H264.label,
+                if (hasHevc) CodecPreference.HEVC.label else "HEVC · not on this device"
+            )
+            pillRow(codecRow, codecLabels, 0) { idx ->
+                if (idx == 1 && !hasHevc) {
+                    toast("No HEVC encoder was found on this device")
+                    return@pillRow
+                }
+                codec = CodecPreference.values()[idx]
+                refreshOutput()
+            }
+            renderedOptions.addView(codecRow)
+            col.addView(renderedOptions)
+        } else {
+            renderedOptions.addView(Ui.sectionTitle(this, "Format"))
+            pillRow(
+                formatRow,
+                listOf(ImageFormat.PNG.label, ImageFormat.JPEG.label), 0
+            ) { idx ->
+                imageFormat = ImageFormat.values()[idx]
+                refreshOutput()
+            }
+            renderedOptions.addView(formatRow)
+            col.addView(renderedOptions)
+        }
+
+        refreshOutput()
+
+        lateinit var dialog: AlertDialog
+        val cancelBtn = Ui.ghostButton(this, "Cancel") { dialog.dismiss() }
+        val exportBtn = Ui.primaryButton(this, "Export") {
+            dialog.dismiss()
+            startExport(
+                isVideo = isVideo,
+                modeRendered = modeRendered,
+                quality = quality,
+                codec = codec,
+                imageFormat = imageFormat
+            )
+        }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, Ui.dp(this@MainActivity, 14f), 0, Ui.dp(this@MainActivity, 8f))
+        }
+        btnRow.addView(cancelBtn)
+        val gap = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        }
+        btnRow.addView(gap)
+        btnRow.addView(exportBtn)
+        col.addView(btnRow)
+
+        dialog = AlertDialog.Builder(this)
+            .setView(col)
+            .setCancelable(true)
+            .create()
+        dialog.show()
+    }
+
+    private fun hasHevcEncoder(): Boolean = runCatching {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        list.codecInfos.any { mi ->
+            mi.isEncoder && mi.supportedTypes.any {
+                it.equals(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            }
+        }
+    }.getOrDefault(false)
+
+    private fun startExport(
+        isVideo: Boolean,
+        modeRendered: Boolean,
+        quality: ExportQuality,
+        codec: CodecPreference,
+        imageFormat: ImageFormat
+    ) {
+        val media = current
+        val snapshot = params
+        exportCancelled.set(false)
+        acquireWakeLock()
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 16f),
+                Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 16f)
+            )
+        }
+        val title = Ui.label(this, "Exporting…", 16f, UiColors.textHi, bold = true)
+        col.addView(title)
+        val pct = Ui.label(this, "0%", 13f, UiColors.accent, bold = true)
+        col.addView(pct)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(UiColors.accent)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                Ui.dp(this@MainActivity, 8f)
+            ).apply { topMargin = Ui.dp(this@MainActivity, 10f) }
+        }
+        col.addView(bar)
+        col.addView(
+            Ui.hintText(this, "Keep the app open while exporting. Large files can take a while.")
+                .apply { setPadding(0, Ui.dp(this@MainActivity, 10f), 0, 0) }
+        )
+        val cancelBtn = Ui.ghostButton(this, "Cancel export") { exportCancelled.set(true) }
+        col.addView(cancelBtn.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 12f) }
+        })
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(col)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        fun onProgress(f: Float) {
+            mainHandler.post {
+                val v = (f.coerceIn(0f, 1f) * 1000).toInt()
+                bar.progress = v
+                pct.text = "${v / 10}%"
+                title.text = if (exportCancelled.get()) "Cancelling…" else "Exporting…"
+            }
+        }
+
+        executor.execute {
+            try {
+                if (isVideo && media is CurrentMedia.Video) {
+                    if (modeRendered) {
+                        val result = VideoExporter.exportRendered(
+                            media.file, media.info, snapshot, quality, codec,
+                            isCancelled = { exportCancelled.get() },
+                            onProgress = ::onProgress
+                        )
+                        check(result.success && result.outputFile != null) { result.message }
+                        val name = FilePublish.exportFileName("mp4")
+                        val uri = FilePublish.publish(this, result.outputFile!!, name, true)
+                        result.outputFile!!.delete()
+                        mainHandler.post {
+                            dialog.dismiss()
+                            showExportSuccess(
+                                title = "Video exported",
+                                lines = listOf(
+                                    name,
+                                    "${result.modeLabel} · ${result.codecLabel}",
+                                    "${result.width}×${result.height} · ${FormatUtils.formatBitrate(result.bitrateBps)}",
+                                    if (result.audioIncluded) "Audio included (original where possible)"
+                                    else "No audio track in output",
+                                    result.message,
+                                    "Saved to Movies/Unanamorphic · original untouched"
+                                ),
+                                shareUri = uri, mime = "video/mp4"
+                            )
+                        }
+                    } else {
+                        val result = VideoExporter.exportRemux(
+                            media.file, media.info,
+                            isCancelled = { exportCancelled.get() },
+                            onProgress = ::onProgress
+                        )
+                        check(result.success && result.outputFile != null) { result.message }
+                        val name = FilePublish.exportFileName("mp4")
+                        val uri = FilePublish.publish(this, result.outputFile!!, name, true)
+                        result.outputFile!!.delete()
+                        mainHandler.post {
+                            dialog.dismiss()
+                            showExportSuccess(
+                                title = "Lossless copy complete",
+                                lines = listOf(
+                                    name,
+                                    "Bit-identical stream copy — zero quality loss",
+                                    "${result.width}×${result.height} · original codec",
+                                    "Saved to Movies/Unanamorphic · original untouched"
+                                ),
+                                shareUri = uri, mime = "video/mp4"
+                            )
+                        }
+                    }
+                } else if (media is CurrentMedia.Image) {
+                    val bmp = media.pattern ?: decodeFullBitmap(media.file!!)
+                    val name = FilePublish.exportFileName(imageFormat.extension)
+                    val temp = File(File(cacheDir, "exports").apply { mkdirs() }, name)
+                    val result = ImageExporter.exportImage(
+                        bmp, snapshot, imageFormat, temp, ::onProgress
+                    )
+                    check(result.success && result.outputFile != null) { result.message }
+                    val uri = FilePublish.publish(this, temp, name, false)
+                    temp.delete()
+                    if (media.pattern == null) bmp.recycle()
+                    mainHandler.post {
+                        dialog.dismiss()
+                        showExportSuccess(
+                            title = "Photo exported",
+                            lines = listOf(
+                                name,
+                                "${result.width}×${result.height} · ${imageFormat.label}",
+                                result.message,
+                                "Saved to Pictures/Unanamorphic · original untouched"
+                            ),
+                            shareUri = uri,
+                            mime = if (imageFormat == ImageFormat.PNG) "image/png" else "image/jpeg"
+                        )
+                    }
+                }
+            } catch (c: VideoExporter.ExportCancelled) {
+                mainHandler.post {
+                    dialog.dismiss()
+                    toast("Export cancelled")
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("Export", "failed", t)
+                mainHandler.post {
+                    dialog.dismiss()
+                    showMessageDialog(
+                        "Export failed",
+                        (t.message ?: t.javaClass.simpleName) +
+                            "\n\nTip: try H.264, the Bypass preset, or a shorter/smaller file."
+                    )
+                }
+            } finally {
+                releaseWakeLock()
+            }
+        }
+    }
+
+    private fun showExportSuccess(title: String, lines: List<String>, shareUri: Uri, mime: String) {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 12f),
+                Ui.dp(this@MainActivity, 20f), Ui.dp(this@MainActivity, 4f)
+            )
+        }
+        col.addView(Ui.label(this, title, 17f, UiColors.textHi, bold = true))
+        for (line in lines) {
+            col.addView(Ui.label(this, line, 13f, UiColors.textMid).apply {
+                setPadding(0, Ui.dp(this@MainActivity, 3f), 0, 0)
+            })
+        }
+        lateinit var dialog: AlertDialog
+        val doneBtn = Ui.ghostButton(this, "Done") { dialog.dismiss() }
+        val shareBtn = Ui.primaryButton(this, "Share") {
+            shareUri(shareUri, mime)
+            dialog.dismiss()
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, Ui.dp(this@MainActivity, 14f), 0, Ui.dp(this@MainActivity, 10f))
+        }
+        row.addView(doneBtn)
+        val gap = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        }
+        row.addView(gap)
+        row.addView(shareBtn)
+        col.addView(row)
+        dialog = AlertDialog.Builder(this).setView(col).setCancelable(true).create()
+        dialog.show()
+    }
+
+    private fun shareUri(uri: Uri, mime: String) {
+        val shareable: Uri = if (uri.scheme == "file") {
+            val f = File(uri.path ?: "")
+            runCatching {
+                FileProvider.getUriForFile(this, "$packageName.provider", f)
+            }.getOrDefault(uri)
+        } else {
+            uri
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, shareable)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "Share export")) }
+            .onFailure { toast("No app available to share to") }
+    }
+
+    private fun showMessageDialog(title: String, message: String) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    // -------------------------------------------------------------- utilities
+    private fun showLoading(text: String) {
+        loadingLabel.text = text
+        loadingOverlay.visibility = View.VISIBLE
+    }
+
+    private fun hideLoading() {
+        loadingOverlay.visibility = View.GONE
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "Unanamorphic:Export"
+            ).apply { acquire(30 * 60 * 1000L) }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+    }
+
+    private fun prefs() = getSharedPreferences("unanamorphic", MODE_PRIVATE)
+
+    private fun loadPrefs() {
+        val p = prefs()
+        params = LensParams.fromStorageString(p.getString("params_v1", null))
+        try {
+            val arr = JSONArray(p.getString("custom_presets_v1", "[]") ?: "[]")
+            customPresets.clear()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name").trim()
+                if (name.isEmpty()) continue
+                customPresets.add(
+                    LensPreset(name, "Custom",
+                        LensParams.fromStorageString(o.optString("params", "")))
+                )
+            }
+        } catch (t: Throwable) {
+            customPresets.clear()
+        }
+    }
+
+    private fun savePrefs() {
+        prefs().edit().putString("params_v1", params.toStorageString()).apply()
+    }
+
+    private fun saveCustomPresets() {
+        val arr = JSONArray()
+        for (preset in customPresets) {
+            arr.put(
+                JSONObject()
+                    .put("name", preset.name)
+                    .put("params", preset.params.toStorageString())
+            )
+        }
+        prefs().edit().putString("custom_presets_v1", arr.toString()).apply()
+    }
+}
+
+/** Two/three-option segmented control used for lens direction. */
+private class SegControl(
+    context: android.content.Context,
+    labels: List<String>,
+    private val onSelect: (Int) -> Unit
+) : LinearLayout(context) {
+
+    private val buttons = mutableListOf<TextView>()
+    var selected: Int = 0
+        private set
+
+    init {
+        orientation = HORIZONTAL
+        background = Ui.glassBg(UiColors.panelLight, UiColors.stroke, 10f, context)
+        setPadding(Ui.dp(context, 4f), Ui.dp(context, 4f), Ui.dp(context, 4f), Ui.dp(context, 4f))
+        labels.forEachIndexed { idx, label ->
+            val btn = TextView(context).apply {
+                text = label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setPadding(
+                    Ui.dp(context, 10f), Ui.dp(context, 8f),
+                    Ui.dp(context, 10f), Ui.dp(context, 8f)
+                )
+                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { select(idx, fire = true) }
+            }
+            buttons.add(btn)
+            addView(btn)
+        }
+        select(0, fire = false)
+    }
+
+    fun select(idx: Int, fire: Boolean = true) {
+        selected = idx
+        buttons.forEachIndexed { j, btn ->
+            val sel = j == idx
+            btn.background = if (sel) {
+                Ui.glassBg(UiColors.accent, null, 7f, context)
+            } else {
+                Ui.glassBg(UiColors.panelLight, null, 7f, context)
+            }
+            btn.setTextColor(
+                if (sel) android.graphics.Color.rgb(6, 12, 20) else UiColors.textMid
+            )
+        }
+        if (fire) onSelect(idx)
+    }
+}

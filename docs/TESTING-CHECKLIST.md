@@ -1,0 +1,60 @@
+# Device Testing Checklist (owner QA)
+
+CI proves the app *builds* and the maths is right. Only a real phone proves
+the *experience*. Work through this list top-to-bottom on your phone, in
+order, and report anything that fails with: preset name + slider values +
+file type (screen recording helps!). — CI শুধু বিল্ড ও ম্যাথস যাচাই করে;
+আসল অভিজ্ঞতা যাচাই হবে আপনার ফোনে। নিচের চেকলিস্টটা ধারাবাহিকভাবে করুন।
+
+## 1. Install & first launch
+- [ ] APK installs (allow "install unknown apps" if prompted), icon looks right
+- [ ] App opens without crash; empty state shows Import / Test chart
+- [ ] Title bar shows **C++ NDK** badge (means the native lib loaded). If it
+      says "Kotlin", report it — specify phone model.
+
+## 2. Test chart (no footage needed)
+- [ ] Open **Test chart** → circles are round in Bypass preset
+- [ ] Classic 2× preset → circles stretch wide; black-strip dots grow long
+      horizontal blue streaks; grid lines near edges bow slightly
+- [ ] Vintage preset → amber streaks, obvious grain, soft corners
+- [ ] Drag each slider in Geometry/Flares/Bokeh/Optics/Colour → preview
+      updates live and smoothly
+- [ ] Guides toggle hides/shows the overlay; blue frame shows current aspect
+
+## 3. Your own video (the real test)
+- [ ] Import a normal phone MP4 → plays, scrub bar works, −1f/+1f step
+- [ ] Portrait phone video (rotation metadata) → plays **upright**
+      (⚠️ if it plays sideways/upside-down, report the phone + file — the
+      rotation direction is a one-line fix)
+- [ ] Squeezed anamorphic-style footage (people look tall/thin) → De-squeeze
+      2× makes them normal again
+- [ ] Flare test: bright lights/headlights at night → horizontal streaks
+
+## 4. Your own photo
+- [ ] Import a JPG → preview sharp, sliders work, portrait EXIF photo upright
+
+## 5. Export — video (check quality mercilessly)
+- [ ] Rendered export (Modern 1.5×, High) → opens in Gallery, plays smoothly,
+      sound present & in sync, resolution/fps match the sheet's promise
+- [ ] Compare exported frame-by-frame vs original (Bypass preset): no mush,
+      no banding surprises, no dropped frames
+- [ ] Lossless copy export → file plays; check size ≈ original (copy, so
+      near-identical); note effects are NOT baked (expected)
+- [ ] HEVC export (if offered) → plays in Gallery/YouTube upload test
+- [ ] Cancel an export mid-way → app stays healthy, no leftover huge temp files
+- [ ] Exported file location: Gallery → Movies/Unanamorphic most likely
+
+## 6. Export — photo
+- [ ] PNG export → pixel-peppy, opens fine, compare vs original at 200% zoom
+- [ ] JPEG export → much smaller, still clean
+
+## 7. Abuse it (studio apps must not die)
+- [ ] Very long video (10+ min), 4K video, HEVC video, screen recording
+- [ ] Huge photo (main-camera 48MP+) — watch for slowness/crash; report size
+- [ ] Rotate phone during playback; background the app during preview
+- [ ] Try a weird file (WhatsApp forward, .mkv, .webm) → expect either
+      success or a *readable* error, never a crash
+
+## Report format
+`Phone model · Android version · file (type/res/duration) · preset+sliders ·
+what happened (screenshot/video)` — one bug per message is fastest.
