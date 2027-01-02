@@ -100,7 +100,7 @@ object ImageExporter {
                 h = source8.height
                 val argb = IntArray(w * h)
                 source8.getPixels(argb, 0, w, 0, 0, w, h)
-                bytes16 = ByteArray(w.toLong() * h * 6)
+                bytes16 = ByteArray(w * h * 6)
                 var o = 0
                 for (px in argb) {
                     val r = (px shr 16) and 0xFF
