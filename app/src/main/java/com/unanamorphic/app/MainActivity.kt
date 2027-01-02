@@ -3,11 +3,13 @@ package com.unanamorphic.app
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Typeface
 import android.media.ExifInterface
 import android.media.MediaCodecList
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +43,7 @@ import com.unanamorphic.app.model.ParamSpecs
 import com.unanamorphic.app.model.Presets
 import com.unanamorphic.app.native.NativeBridge
 import com.unanamorphic.app.render.PreviewController
+import com.unanamorphic.app.ui.CropOverlayView
 import com.unanamorphic.app.ui.GuidesView
 import com.unanamorphic.app.ui.LensMarkView
 import com.unanamorphic.app.ui.PanelMotion
@@ -111,6 +114,10 @@ class MainActivity : AppCompatActivity() {
     private var blackFramesSec = 0f
     private var fallbackAnnounced = false
     private var compareHeld = false
+    private var cropMode = false
+    private val cropRect = floatArrayOf(0f, 0f, 1f, 1f)
+    private lateinit var cropOverlay: CropOverlayView
+    private lateinit var cropToggleBtn: TextView
     private var heightSpring: SpringValue? = null
     private var playStyledPlaying: Boolean? = null
     private var scrubbing = false
@@ -350,6 +357,19 @@ class MainActivity : AppCompatActivity() {
         directVideoView = TextureView(this).apply { visibility = View.GONE }
         playerBox.addView(
             directVideoView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        cropOverlay = CropOverlayView(this).apply {
+            visibility = View.GONE
+            listener = object : CropOverlayView.Listener {
+                override fun onRectChanged() = syncCrop()
+            }
+        }
+        playerBox.addView(
+            cropOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -690,7 +710,7 @@ class MainActivity : AppCompatActivity() {
         squeezeCard.addView(Ui.sectionTitle(this, "Squeeze"))
         val squeezeSpec = ParamSpec(
             "squeeze", "Squeeze factor", ParamSpecs.GROUP_GEOMETRY, 1.0f, 2.2f,
-            "Real lenses: 1.33× · 1.5× · 1.6× · 1.8× · 2×"
+            "1.00× = original aspect (no stretch). Real anamorphics: 1.33× · 1.5× · 1.6× · 1.8× · 2×. Only raise for genuinely squeezed footage or a deliberate look — for reframing use Crop."
         ) { "%.2f×".format(it) }
         squeezeRow = SliderRow(this, squeezeSpec, params.squeeze) { v ->
             onParamChanged("squeeze", v)
@@ -762,6 +782,42 @@ class MainActivity : AppCompatActivity() {
             onParamChanged("targetAspect", v)
         }
         framingCard.addView(targetRow!!)
+
+        // Crop card (photo-editor style, WYSIWYG via the shader)
+        val cropCard = card(panel)
+        cropCard.addView(Ui.sectionTitle(this, "Crop — reframe without stretching"))
+        cropCard.addView(Ui.hintText(
+            this,
+            "Drag the corners or the picture in the player. Crop never distorts: " +
+                "it selects pixels. (Squeeze, by contrast, stretches — use it only " +
+                "for genuinely squeezed footage.)"
+        ))
+        val cropRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        cropToggleBtn = Ui.pill(this, "✂ Crop") { toggleCropMode() }
+        cropRow.addView(cropToggleBtn)
+        cropRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        })
+        cropRow.addView(Ui.pill(this, "Reset full") { resetCrop() })
+        cropCard.addView(cropRow)
+        val cropAspectRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val aspects = listOf(
+            "2.39" to 2.39f, "2.00" to 2.0f, "1.85" to 1.85f,
+            "16:9" to 1.7778f, "4:3" to 1.3333f
+        )
+        for ((label, ar) in aspects) {
+            cropAspectRow.addView(Ui.pill(this, label) {
+                cropOverlay.sourceWidth = currentDisplayDims().first
+                cropOverlay.sourceHeight = currentDisplayDims().second
+                cropOverlay.setAspect(ar)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = Ui.dp(this@MainActivity, 6f) }
+            })
+        }
+        cropCard.addView(cropAspectRow)
 
         // Media rotation card
         val mediaCard = card(panel)
@@ -1050,21 +1106,62 @@ class MainActivity : AppCompatActivity() {
     private fun currentDisplayDims(): Pair<Int, Int> {
         val user = preview?.userRotationDeg() ?: 0
         val swapped = user == 90 || user == 270
+        val cw = cropRect[2].coerceIn(0.05f, 1f)
+        val ch = cropRect[3].coerceIn(0.05f, 1f)
         return when (val c = current) {
             is CurrentMedia.Video -> {
-                val base = c.info.displayWidth to c.info.displayHeight
+                val base = Pair(
+                    Math.round(c.info.displayWidth * cw).toInt().coerceAtLeast(2),
+                    Math.round(c.info.displayHeight * ch).toInt().coerceAtLeast(2)
+                )
                 if (swapped) base.second to base.first else base
             }
             is CurrentMedia.Image -> {
-                val base = c.info.displayWidth to c.info.displayHeight
+                val base = Pair(
+                    Math.round(c.info.displayWidth * cw).toInt().coerceAtLeast(2),
+                    Math.round(c.info.displayHeight * ch).toInt().coerceAtLeast(2)
+                )
                 if (swapped) base.second to base.first else base
             }
             else -> 16 to 9
         }
     }
 
+    private fun toggleCropMode() {
+        cropMode = !cropMode
+        cropOverlay.visibility = if (cropMode) View.VISIBLE else View.GONE
+        guidesView.visibility = if (guidesOn && !cropMode) View.VISIBLE else View.GONE
+        cropToggleBtn.text = if (cropMode) "✓ Done" else "✂ Crop"
+        cropOverlay.sourceWidth = currentDisplayDims().first
+        cropOverlay.sourceHeight = currentDisplayDims().second
+        glView.requestRender()
+    }
+
+    private fun resetCrop() {
+        cropOverlay.reset()
+        cropRect[0] = 0f; cropRect[1] = 0f; cropRect[2] = 1f; cropRect[3] = 1f
+        preview?.setCrop(cropRect)
+        updateGuides()
+        adjustPlayerHeight()
+        toast("Crop reset to full frame")
+    }
+
+    private fun syncCrop() {
+        val r = cropOverlay.rect
+        cropRect[0] = r.left.coerceIn(0f, 1f)
+        cropRect[1] = r.top.coerceIn(0f, 1f)
+        cropRect[2] = r.width().coerceIn(0.05f, 1f)
+        cropRect[3] = r.height().coerceIn(0.05f, 1f)
+        preview?.setCrop(cropRect)
+        updateGuides()
+        adjustPlayerHeight()
+    }
+
     private fun rotateMedia(deg: Int) {
         preview?.rotateBy(deg)
+        cropOverlay.reset()
+        cropRect[0] = 0f; cropRect[1] = 0f; cropRect[2] = 1f; cropRect[3] = 1f
+        preview?.setCrop(cropRect)
         updateGuides()
         adjustPlayerHeight()
         val total = preview?.userRotationDeg() ?: 0
@@ -1107,7 +1204,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleGuides() {
         guidesOn = !guidesOn
-        if (guidesOn) {
+        if (guidesOn && !cropMode) {
             guidesView.visibility = View.VISIBLE
             guidesView.alpha = 0f
             SpringValue(0f) { guidesView.alpha = it }
@@ -1246,6 +1343,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun onMediaLoaded(info: MediaProbeInfo) {
         emptyOverlay.visibility = View.GONE
+        cropOverlay.reset()
+        cropRect[0] = 0f; cropRect[1] = 0f; cropRect[2] = 1f; cropRect[3] = 1f
+        preview?.setCrop(cropRect)
         val kind = if (info.isVideo) "VIDEO" else "PHOTO"
         mediaInfoLabel.text = buildString {
             append("$kind · ${info.displayName}\n")
@@ -1269,34 +1369,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun decodePreviewBitmap(file: File): Bitmap {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        FileInputStream(file).use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = FileInputStream(file).use { BitmapFactory.decodeStream(it, null, opts) }
-            ?: throw IllegalStateException("Could not decode this image.")
+        val bmp = decodeBitmapWithFallback(file, 1600)
+            ?: throw IllegalStateException(decodeErrorMessage(file))
         return applyExifRotation(bmp, file)
     }
 
     private fun decodeFullBitmap(file: File): Bitmap {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        FileInputStream(file).use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        // Cap total pixels (~32 MP) + longest edge (8192) for memory safety.
-        while (true) {
-            val w = bounds.outWidth / sample
-            val h = bounds.outHeight / sample
-            if (w.toLong() * h.toLong() <= 32_000_000L &&
-                max(w, h) <= 8192
-            ) break
-            sample *= 2
-            if (sample > 64) break
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = FileInputStream(file).use { BitmapFactory.decodeStream(it, null, opts) }
-            ?: throw IllegalStateException("Could not decode this image.")
+        val bmp = decodeBitmapWithFallback(file, 8192)
+            ?: throw IllegalStateException(decodeErrorMessage(file))
         return applyExifRotation(bmp, file)
+    }
+
+    /** BitmapFactory first, then ImageDecoder (API 28+) for exotic formats. */
+    private fun decodeBitmapWithFallback(file: File, maxEdge: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            FileInputStream(file).use { BitmapFactory.decodeStream(it, null, bounds) }
+        }
+        var sample = 1
+        while (max(bounds.outWidth, bounds.outHeight) / sample > maxEdge) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val direct = runCatching {
+            FileInputStream(file).use { BitmapFactory.decodeStream(it, null, opts) }
+        }.getOrNull()
+        if (direct != null) return direct
+        if (Build.VERSION.SDK_INT >= 28) {
+            return runCatching {
+                val src = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    if (maxOf(info.size.width, info.size.height) > maxEdge) {
+                        decoder.setTargetSize(
+                            info.size.width / sample,
+                            info.size.height / sample
+                        )
+                    }
+                }
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun decodeErrorMessage(file: File): String {
+        val ext = file.extension.lowercase()
+        val rawExts = setOf("dng", "raw", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf")
+        return if (ext in rawExts) {
+            "This $ext RAW couldn't be decoded on this device. In-camera RAW " +
+                "support varies by vendor — convert to JPEG, or keep shooting DNG " +
+                "with embedded JPEG if your camera allows."
+        } else {
+            "Could not decode this image on this device."
+        }
     }
 
     private fun applyExifRotation(bmp: Bitmap, file: File): Bitmap {
@@ -1602,6 +1724,7 @@ class MainActivity : AppCompatActivity() {
                         val result = VideoExporter.exportRendered(
                             media.file, media.info, snapshot, quality, codec,
                             extraRotation = preview?.userRotationDeg() ?: 0,
+                            crop = cropRect.copyOf(),
                             isCancelled = { exportCancelled.get() },
                             onProgress = ::onProgress
                         )
@@ -1656,7 +1779,8 @@ class MainActivity : AppCompatActivity() {
                     val temp = File(File(cacheDir, "exports").apply { mkdirs() }, name)
                     val result = ImageExporter.exportImage(
                         bmp, snapshot, imageFormat, temp, ::onProgress,
-                        extraRotation = preview?.userRotationDeg() ?: 0
+                        extraRotation = preview?.userRotationDeg() ?: 0,
+                        crop = cropRect.copyOf()
                     )
                     check(result.success && result.outputFile != null) { result.message }
                     val uri = FilePublish.publish(this, temp, name, false)
@@ -1866,7 +1990,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPrefs() {
         val p = prefs()
-        params = LensParams.fromStorageString(p.getString("params_v1", null))
+        // v2 key: v1.5 changed the DEFAULTS (squeeze 1.0 = no stretch, softer
+        // look, denoise on). Stale v1 strings carried the old squeezed/washed
+        // defaults, so they are deliberately not migrated.
+        params = LensParams.fromStorageString(p.getString("params_v2", null))
         try {
             val arr = JSONArray(p.getString("custom_presets_v1", "[]") ?: "[]")
             customPresets.clear()
@@ -1885,7 +2012,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun savePrefs() {
-        prefs().edit().putString("params_v1", params.toStorageString()).apply()
+        prefs().edit().putString("params_v2", params.toStorageString()).apply()
     }
 
     private fun saveCustomPresets() {

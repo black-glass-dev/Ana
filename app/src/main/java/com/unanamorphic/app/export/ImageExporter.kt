@@ -49,14 +49,15 @@ object ImageExporter {
         format: ImageFormat,
         outputFile: File,
         onProgress: (Float) -> Unit,
-        extraRotation: Int = 0
+        extraRotation: Int = 0,
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ): ImageExportResult {
         onProgress(0.15f)
         return try {
-            exportWithGl(source, params, format, outputFile, onProgress, extraRotation)
+            exportWithGl(source, params, format, outputFile, onProgress, extraRotation, crop)
         } catch (t: Throwable) {
             Log.w(TAG, "GL image export failed, trying CPU fallback", t)
-            exportWithCpu(source, params, format, outputFile, onProgress)
+            exportWithCpu(source, params, format, outputFile, onProgress, crop)
         }
     }
 
@@ -66,7 +67,8 @@ object ImageExporter {
         format: ImageFormat,
         outputFile: File,
         onProgress: (Float) -> Unit,
-        extraRotation: Int
+        extraRotation: Int,
+        crop: FloatArray
     ): ImageExportResult {
         val eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
@@ -119,9 +121,13 @@ object ImageExporter {
 
             val effRot = ((extraRotation % 360) + 360) % 360
             val rotSwap = effRot == 90 || effRot == 270
+            val cw = crop.getOrElse(2) { 1f }.coerceIn(0.05f, 1f)
+            val ch = crop.getOrElse(3) { 1f }.coerceIn(0.05f, 1f)
+            val srcW = Math.round(work.width * cw).toInt().coerceAtLeast(2)
+            val srcH = Math.round(work.height * ch).toInt().coerceAtLeast(2)
             val (outW, outH) = NativeBridge.computeOutputSize(
-                if (rotSwap) work.height else work.width,
-                if (rotSwap) work.width else work.height,
+                if (rotSwap) srcH else srcW,
+                if (rotSwap) srcW else srcH,
                 params
             )
 
@@ -174,12 +180,13 @@ object ImageExporter {
                     useExternal = false,
                     texMatrix = LensGL.identityMatrix(),
                     params = params,
-                    displayW = if (rotSwap) work.height else work.width,
-                    displayH = if (rotSwap) work.width else work.height,
+                    displayW = if (rotSwap) srcH else srcW,
+                    displayH = if (rotSwap) srcW else srcH,
                     outW = outW,
                     outH = outH,
                     rotation = effRot,
-                    timeSec = 0.5f
+                    timeSec = 0.5f,
+                    crop = crop
                 )
             } finally {
                 lens.release()
@@ -244,13 +251,27 @@ object ImageExporter {
         params: LensParams,
         format: ImageFormat,
         outputFile: File,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ): ImageExportResult {
         try {
-            val w = source.width
-            val h = source.height
+            val cw = crop.getOrElse(2) { 1f }.coerceIn(0.05f, 1f)
+            val chh = crop.getOrElse(3) { 1f }.coerceIn(0.05f, 1f)
+            val cropped: Bitmap = if (cw < 0.999f || chh < 0.999f) {
+                val cx = (source.width * crop.getOrElse(0) { 0f }).toInt()
+                    .coerceIn(0, source.width - 1)
+                val cy = (source.height * crop.getOrElse(1) { 0f }).toInt()
+                    .coerceIn(0, source.height - 1)
+                val cwidth = (source.width * cw).toInt()
+                    .coerceAtMost(source.width - cx).coerceAtLeast(1)
+                val cheight = (source.height * chh).toInt()
+                    .coerceAtMost(source.height - cy).coerceAtLeast(1)
+                Bitmap.createBitmap(source, cx, cy, cwidth, cheight)
+            } else source
+            val w = cropped.width
+            val h = cropped.height
             val argb = IntArray(w * h)
-            source.getPixels(argb, 0, w, 0, 0, w, h)
+            cropped.getPixels(argb, 0, w, 0, 0, w, h)
             val rgba = ByteArray(w * h * 4)
             for (i in argb.indices) {
                 val p = argb[i]

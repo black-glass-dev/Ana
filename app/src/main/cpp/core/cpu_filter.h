@@ -16,6 +16,7 @@ struct CpuFilterParams {
     float vignette = 0.0f;             // 0..1
     float liftBlacks = 0.0f;           // 0..1
     float grain = 0.0f;                // 0..1
+    float denoise = 0.0f;              // 0..1 chroma-weighted noise reduction
     uint32_t seed = 0x9E3779B9u;
 };
 

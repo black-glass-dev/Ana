@@ -167,7 +167,8 @@ class LensGL {
         outW: Int,
         outH: Int,
         rotation: Int,
-        timeSec: Float
+        timeSec: Float,
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ) {
         if (!available) return
         val prog = (if (useExternal) progOes else prog2d) ?: return
@@ -185,6 +186,12 @@ class LensGL {
         val effStretch = if (params.squeezeMode == 1) 1f / params.squeeze else params.squeeze
 
         GLES20.glUniform2f(prog.loc("uSrcSize"), displayW.toFloat(), displayH.toFloat())
+        GLES20.glUniform4f(
+            prog.loc("uCrop"),
+            crop.getOrElse(0) { 0f }, crop.getOrElse(1) { 0f },
+            crop.getOrElse(2) { 1f }, crop.getOrElse(3) { 1f }
+        )
+        GLES20.glUniform1f(prog.loc("uDenoise"), params.denoise)
         GLES20.glUniform2f(prog.loc("uOutSize"), outW.toFloat(), outH.toFloat())
         GLES20.glUniform1f(prog.loc("uDisplayAR"), displayAR)
         GLES20.glUniform1f(prog.loc("uEffStretch"), effStretch)

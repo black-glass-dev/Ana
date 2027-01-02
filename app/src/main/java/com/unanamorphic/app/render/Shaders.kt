@@ -38,6 +38,8 @@ object Shaders {
     private val fragmentBody: String = """
         uniform mat4 uTexMatrix;
         uniform vec2 uSrcSize;
+        uniform vec4 uCrop;      // displayed-source crop rect: x, y, width, height
+        uniform float uDenoise;
         uniform vec2 uOutSize;
         uniform float uDisplayAR;
         uniform float uEffStretch;
@@ -92,7 +94,10 @@ object Shaders {
         }
 
         vec4 sampleAt(vec2 displayedUv) {
-            vec2 s = rotateStored(displayedUv);
+            // The user's crop rect lives in DISPLAYED-source space: map into
+            // it first, then apply metadata rotation for the stored frame.
+            vec2 d = uCrop.xy + displayedUv * uCrop.zw;
+            vec2 s = rotateStored(d);
             vec4 t = uTexMatrix * vec4(s, 0.0, 1.0);
             return texture2D(uTex, t.xy);
         }
@@ -154,6 +159,29 @@ object Shaders {
             col.r = sampleAt(suv + caOff).r;
             col.g = centre.g;
             col.b = sampleAt(suv - caOff).b;
+
+            // --- chroma/luma denoise (bilateral cross, RAW / high-ISO) ------
+            if (uDenoise > 0.001) {
+                vec2 px = 1.0 / max(uSrcSize, vec2(1.0)) * 1.5;
+                vec3 c1 = sampleAt(suv + vec2(px.x, 0.0)).rgb;
+                vec3 c2 = sampleAt(suv - vec2(px.x, 0.0)).rgb;
+                vec3 c3 = sampleAt(suv + vec2(0.0, px.y)).rgb;
+                vec3 c4 = sampleAt(suv - vec2(0.0, px.y)).rgb;
+                float l0 = luminance(col);
+                float ln = (luminance(c1) + luminance(c2) +
+                            luminance(c3) + luminance(c4)) * 0.25;
+                // chroma-only averaging first: kills green/blue speckle while
+                // keeping luminance detail
+                vec3 chromaAvg = ((col - vec3(l0)) + (c1 - vec3(luminance(c1))) +
+                    (c2 - vec3(luminance(c2))) + (c3 - vec3(luminance(c3))) +
+                    (c4 - vec3(luminance(c4)))) / 5.0;
+                float edgeGuard = 1.0 - clamp(abs(l0 - ln) * 4.0, 0.0, 0.9);
+                col = mix(col, vec3(l0) + chromaAvg, uDenoise * edgeGuard);
+                // gentle luma smoothing for heavy grain (keeps ~78% detail)
+                float lumaAvg = (l0 + ln) * 0.5;
+                col = mix(col, vec3(lumaAvg), uDenoise * 0.22);
+                centre = vec4(col, 1.0);  // downstream stages see clean pixels
+            }
 
             // --- directional blurs (bokeh / softness / astigmatism) ---------
             vec2 texel = 1.0 / max(uOutSize, vec2(1.0));

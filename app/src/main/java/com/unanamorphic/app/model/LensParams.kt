@@ -7,19 +7,21 @@ package com.unanamorphic.app.model
  */
 data class LensParams(
     // --- Geometry -------------------------------------------------------
-    /** Horizontal squeeze factor of the simulated lens, 1.00–2.20. */
-    val squeeze: Float = 1.5f,
+    /** Horizontal squeeze factor of the simulated lens, 1.00–2.20.
+     *  Default 1.00 = imported media keeps its ORIGINAL aspect (no stretch);
+     *  raise it only for genuinely squeezed footage or deliberate simulation. */
+    val squeeze: Float = 1.0f,
     /** 0 = de-squeeze (widen, correct squeezed footage), 1 = squeeze (narrow). */
     val squeezeMode: Int = 0,
     /** 0 = automatic (source AR × squeeze^±1); otherwise crop/fit to this AR. */
     val targetAspect: Float = 0f,
     /** Non-uniform squeeze across the field ("anamorphic mumps"). 0–1. */
-    val mumps: Float = 0.30f,
+    val mumps: Float = 0.25f,
     /** Cylindrical-perspective edge bow. -1 (pinch) … 1 (barrel). */
-    val edgeDistortion: Float = 0.20f,
+    val edgeDistortion: Float = 0.15f,
 
     // --- Flares & glow ----------------------------------------------------
-    val flareIntensity: Float = 0.55f,
+    val flareIntensity: Float = 0.40f,
     /** How far the horizontal streak reaches across the frame. */
     val flareLength: Float = 0.65f,
     /** Brightness above which streaks form. */
@@ -27,33 +29,35 @@ data class LensParams(
     val flareHue: Float = 215f,
     val flareSaturation: Float = 0.75f,
     /** Soft bloom around highlights. */
-    val halation: Float = 0.35f,
+    val halation: Float = 0.28f,
 
     // --- Bokeh & focus character -----------------------------------------
     /** Amount of simulated out-of-focus highlight spread. */
-    val bokehBlur: Float = 0.35f,
+    val bokehBlur: Float = 0.28f,
     /** 0 = round bokeh … 1 = fully oval (vertical) bokeh. */
     val ovalBokeh: Float = 0.65f,
     /** Corner/edge softness falloff. */
-    val edgeSoftness: Float = 0.30f,
+    val edgeSoftness: Float = 0.22f,
     /** Horizontal-vs-vertical focus difference. */
     val astigmatism: Float = 0.25f,
 
     // --- Optics ------------------------------------------------------------
-    val chromaticAberration: Float = 0.35f,
-    val vignette: Float = 0.35f,
+    val chromaticAberration: Float = 0.28f,
+    val vignette: Float = 0.30f,
 
     // --- Colour & finish ---------------------------------------------------
     /** Lifted blacks / washed highlights (veiling glare). */
-    val liftBlacks: Float = 0.10f,
+    val liftBlacks: Float = 0.05f,
     /** S-curve strength. */
     val contrastCurve: Float = 0.25f,
     val saturation: Float = 1.05f,
     /** Coating tint strength applied in the shadows. */
     val coatingTint: Float = 0.25f,
     val tintHue: Float = 220f,
-    val grain: Float = 0.10f,
-    val grainSize: Float = 1.0f
+    val grain: Float = 0.08f,
+    val grainSize: Float = 1.0f,
+    /** Chroma/luma noise reduction for RAW / high-ISO sources, 0–1. */
+    val denoise: Float = 0.25f
 ) {
     /** Clamps every field into its sane operating range (never trusts input). */
     fun validated(): LensParams = copy(
@@ -81,7 +85,8 @@ data class LensParams(
         coatingTint = coatingTint.coerceIn(0f, 1f),
         tintHue = ((tintHue % 360f) + 360f) % 360f,
         grain = grain.coerceIn(0f, 1f),
-        grainSize = grainSize.coerceIn(0.5f, 2.5f)
+        grainSize = grainSize.coerceIn(0.5f, 2.5f),
+        denoise = denoise.coerceIn(0f, 1f)
     )
 
     fun get(key: String): Float = when (key) {
@@ -108,6 +113,7 @@ data class LensParams(
         "tintHue" -> tintHue
         "grain" -> grain
         "grainSize" -> grainSize
+        "denoise" -> denoise
         else -> 0f
     }
 
@@ -135,6 +141,7 @@ data class LensParams(
         "tintHue" -> copy(tintHue = value)
         "grain" -> copy(grain = value)
         "grainSize" -> copy(grainSize = value)
+        "denoise" -> copy(denoise = value)
         else -> this
     }.validated()
 
@@ -168,7 +175,8 @@ data class LensParams(
             "coatingTint" to coatingTint.toString(),
             "tintHue" to tintHue.toString(),
             "grain" to grain.toString(),
-            "grainSize" to grainSize.toString()
+            "grainSize" to grainSize.toString(),
+            "denoise" to denoise.toString()
         )
         return entries.joinToString(";") { "${it.first}=${it.second}" }
     }
@@ -183,7 +191,8 @@ data class LensParams(
             bokehBlur = 0f, ovalBokeh = 0f, edgeSoftness = 0f, astigmatism = 0f,
             chromaticAberration = 0f, vignette = 0f,
             liftBlacks = 0f, contrastCurve = 0f, saturation = 1f,
-            coatingTint = 0f, tintHue = 220f, grain = 0f, grainSize = 1f
+            coatingTint = 0f, tintHue = 220f, grain = 0f, grainSize = 1f,
+            denoise = 0f
         )
 
         fun fromStorageString(raw: String?): LensParams {
@@ -287,6 +296,8 @@ object ParamSpecs {
             "Colour fringing grows toward the edges"),
         ParamSpec("vignette", "Vignetting", GROUP_OPTICS, 0f, 1f,
             "Corner darkening"),
+        ParamSpec("denoise", "Noise reduction", GROUP_OPTICS, 0f, 1f,
+            "Cleans colour speckle & grain (RAW / high-ISO sources)"),
         ParamSpec("liftBlacks", "Lifted blacks", GROUP_COLOR, 0f, 0.5f,
             "Washed highlights / veiling glare"),
         ParamSpec("contrastCurve", "Contrast curve", GROUP_COLOR, 0f, 1f,

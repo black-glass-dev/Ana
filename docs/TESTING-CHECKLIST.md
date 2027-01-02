@@ -63,6 +63,36 @@ file type (screen recording helps!). — CI শুধু বিল্ড ও ম
 - [ ] Try a weird file (WhatsApp forward, .mkv, .webm) → expect either
       success or a *readable* error, never a crash
 
+## 8. Crop (v1.5 — the squeeze no longer stretches)
+- [ ] Import a normal (non-squeezed) video/photo → the picture must look
+      UNSTRETCHED now (defaults no longer apply a squeeze factor)
+- [ ] Lens tab → "Crop" card → tap "✂ Crop" → dimmed frame with blue crop box
+- [ ] Drag a corner handle → box resizes freely; drag inside → box moves
+- [ ] Preview updates LIVE while dragging; what you see is what exports
+- [ ] Tap "✓ Done" → crop box hides; "Reset full" → box snaps back to full frame
+- [ ] Aspect presets (2.39 / 2.00 / 1.85 / 16:9 / 4:3) → box snaps to that
+      shape, centred, and you can still drag it around afterwards
+- [ ] Crop a corner of a photo → export → exported image contains exactly the
+      cropped region, sharp, at the cropped size (no stretching, no letterbox)
+- [ ] Crop a video → rendered export → plays cropped, AR matches the crop box
+- [ ] Rotate media ±90° → crop box resets (expected: crop lives in the
+      displayed frame); re-crop and export again
+- [ ] Tiny crop (near the minimum) → still smooth, no crash
+
+## 9. Noise reduction (v1.5 — RAW / high-ISO colour speckle)
+- [ ] Import a RAW/DNG (or a dark high-ISO JPEG) → green/blue speckle visibly
+      reduced by default (Noise reduction slider = 0.25)
+- [ ] Lens tab → Optics group → "Noise reduction" 0 → speckle returns;
+      0.6–1.0 → strong smoothing, fine detail should mostly survive
+- [ ] Edges stay crisp (text, window frames) — denoise must not smear lines
+- [ ] Export a denoised photo → exported file matches the preview
+
+## 10. Look & veil (v1.5)
+- [ ] Default look: picture should be clean/punchy — NO milky white haze
+- [ ] "Lift blacks" slider low (0.05 default) → deep blacks back; slider still
+      reaches 1.0 if you want the faded-film look on purpose
+- [ ] Flare/halation/bokeh defaults feel softer; sliders still span 0–1
+
 ## Report format
 `Phone model · Android version · file (type/res/duration) · preset+sliders ·
 what happened (screenshot/video)` — one bug per message is fastest.

@@ -109,6 +109,10 @@ class PreviewController(
     @Volatile
     private var pendingResumeMs: Long = 0L
 
+    /** Normalized crop rect (x, y, w, h) in displayed-source space. */
+    @Volatile
+    private var cropRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+
     // ---------------------------------------------------------------- state
     private var surfaceTexture: SurfaceTexture? = null
     private var oesTextureId: Int = 0
@@ -223,6 +227,12 @@ class PreviewController(
     }
 
     fun userRotationDeg(): Int = userRotation
+
+    /** Live crop (x, y, w, h normalized) — the shader samples inside it. */
+    fun setCrop(rect: FloatArray) {
+        cropRect = rect.copyOf()
+        glView.requestRender()
+    }
 
     private fun recomputeDisplayDims() {
         rotation = ((metaRotation + userRotation) % 360 + 360) % 360
@@ -555,7 +565,8 @@ class PreviewController(
                         outW = viewW,
                         outH = viewH,
                         rotation = rotation,
-                        timeSec = timeSec
+                        timeSec = timeSec,
+                        crop = cropRect
                     )
                     framesDrawn++
                 }
@@ -597,7 +608,8 @@ class PreviewController(
                         outW = viewW,
                         outH = viewH,
                         rotation = rotation,
-                        timeSec = timeSec
+                        timeSec = timeSec,
+                        crop = cropRect
                     )
                     framesDrawn++
                 }

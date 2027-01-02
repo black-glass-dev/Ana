@@ -49,6 +49,61 @@ std::vector<uint8_t> applyCpuFilter(const uint8_t* rgba, int32_t inW, int32_t in
     outH = size.height;
 
     std::vector<uint8_t> dst(static_cast<size_t>(outW) * outH * 4);
+
+    // Denoise pre-pass (mirrors the GPU shader): chroma-weighted 5-tap cross
+    // average with an edge guard, plus gentle luma smoothing. Operates on a
+    // copy so later stages (CA offsets, de-squeeze resample) read clean pixels.
+    std::vector<uint8_t> src;
+    const uint8_t* sourcePx = rgba;
+    const float dn = clamp01(params.denoise);
+    if (dn > 0.001f) {
+        src.assign(rgba, rgba + static_cast<size_t>(inW) * inH * 4);
+        auto tap = [&src, inW, inH](int32_t x, int32_t y) -> const uint8_t* {
+            x = static_cast<int32_t>(clampFloat(static_cast<float>(x), 0.0f,
+                                                static_cast<float>(inW - 1)));
+            y = static_cast<int32_t>(clampFloat(static_cast<float>(y), 0.0f,
+                                                static_cast<float>(inH - 1)));
+            return &src[(static_cast<size_t>(y) * inW + x) * 4];
+        };
+        auto lum = [](const uint8_t* p) -> float {
+            return (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 255.0f;
+        };
+        for (int32_t y = 0; y < inH; ++y) {
+            for (int32_t x = 0; x < inW; ++x) {
+                const uint8_t* c = tap(x, y);
+                const uint8_t* n1 = tap(x + 1, y);
+                const uint8_t* n2 = tap(x - 1, y);
+                const uint8_t* n3 = tap(x, y + 1);
+                const uint8_t* n4 = tap(x, y - 1);
+                const float l0 = lum(c);
+                const float ln = (lum(n1) + lum(n2) + lum(n3) + lum(n4)) * 0.25f;
+                const float edgeGuard = 1.0f - clamp01(std::abs(l0 - ln) * 4.0f) * 0.9f;
+                const float mixAmt = dn * edgeGuard;
+                // Chroma-only averaging kills colour speckle, keeps detail.
+                float rgb[3];
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float c0 = static_cast<float>(c[ch]) / 255.0f;
+                    const float q1 = static_cast<float>(n1[ch]) / 255.0f;
+                    const float q2 = static_cast<float>(n2[ch]) / 255.0f;
+                    const float q3 = static_cast<float>(n3[ch]) / 255.0f;
+                    const float q4 = static_cast<float>(n4[ch]) / 255.0f;
+                    const float chromaAvg =
+                        ((c0 - l0) + (q1 - lum(n1)) + (q2 - lum(n2)) +
+                         (q3 - lum(n3)) + (q4 - lum(n4))) / 5.0f;
+                    const float cleaned = l0 + chromaAvg;
+                    rgb[ch] = c0 + (cleaned - c0) * mixAmt;
+                }
+                const float lumaAvg = (l0 + ln) * 0.5f;
+                for (int ch = 0; ch < 3; ++ch) {
+                    rgb[ch] += (lumaAvg - rgb[ch]) * (dn * 0.22f);
+                    src[(static_cast<size_t>(y) * inW + x) * 4 + ch] =
+                        static_cast<uint8_t>(std::lround(clamp01(rgb[ch]) * 255.0f));
+                }
+            }
+        }
+        sourcePx = src.data();
+    }
+
     const float squeeze = clampFloat(params.squeeze, 1.0f, 3.0f);
     const float caPx = clamp01(params.chromaticAberration) * 0.01f;  // fraction of width
     const float vig = clamp01(params.vignette);
@@ -70,9 +125,9 @@ std::vector<uint8_t> applyCpuFilter(const uint8_t* rgba, int32_t inW, int32_t in
             const float ox = (std::abs(dx) > 1e-6f) ? (dx / std::sqrt(dx * dx + dy * dy + 1e-9f)) : 0.0f;
             const float oy = (std::abs(dy) > 1e-6f) ? (dy / std::sqrt(dx * dx + dy * dy + 1e-9f)) : 0.0f;
 
-            float r = sampleChannel(rgba, inW, inH, sx + ox * ca, sy + oy * ca, 0);
-            float g = sampleChannel(rgba, inW, inH, sx, sy, 1);
-            float b = sampleChannel(rgba, inW, inH, sx - ox * ca, sy - oy * ca, 2);
+            float r = sampleChannel(sourcePx, inW, inH, sx + ox * ca, sy + oy * ca, 0);
+            float g = sampleChannel(sourcePx, inW, inH, sx, sy, 1);
+            float b = sampleChannel(sourcePx, inW, inH, sx - ox * ca, sy - oy * ca, 2);
 
             // Vignette (elliptical falloff).
             const float d2 = dx * dx * 1.6f + dy * dy * 2.2f;

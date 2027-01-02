@@ -36,7 +36,7 @@ object NativeBridge {
     external fun nativeApplyCpuFilter(
         pixels: ByteArray, w: Int, h: Int,
         squeeze: Float, chromAbb: Float, vignette: Float, lift: Float, grain: Float,
-        seed: Int, outDims: IntArray
+        denoise: Float, seed: Int, outDims: IntArray
     ): ByteArray?
 
     fun version(): String =
@@ -83,7 +83,7 @@ object NativeBridge {
             val dims = IntArray(2)
             val out = nativeApplyCpuFilter(
                 rgba, w, h, p.squeeze, p.chromaticAberration, p.vignette,
-                p.liftBlacks, p.grain, 0x9E3779B9.toInt(), dims
+                p.liftBlacks, p.grain, p.denoise, 0x9E3779B9.toInt(), dims
             ) ?: return null
             if (dims[0] <= 0 || dims[1] <= 0) null else Triple(out, dims[0], dims[1])
         }.getOrNull()

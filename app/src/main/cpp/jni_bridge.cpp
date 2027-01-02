@@ -48,7 +48,7 @@ JNIEXPORT jbyteArray JNICALL
 Java_com_unanamorphic_app_native_NativeBridge_nativeApplyCpuFilter(
         JNIEnv* env, jclass /*clazz*/, jbyteArray pixels, jint w, jint h,
         jfloat squeeze, jfloat chromAbb, jfloat vignette, jfloat lift, jfloat grain,
-        jint seed, jintArray outDims) {
+        jfloat denoise, jint seed, jintArray outDims) {
     if (pixels == nullptr || w <= 0 || h <= 0) return nullptr;
     const jsize len = env->GetArrayLength(pixels);
     if (len < w * h * 4) return nullptr;
@@ -62,6 +62,7 @@ Java_com_unanamorphic_app_native_NativeBridge_nativeApplyCpuFilter(
     p.vignette = vignette;
     p.liftBlacks = lift;
     p.grain = grain;
+    p.denoise = denoise;
     p.seed = static_cast<uint32_t>(seed);
 
     int32_t outW = 0, outH = 0;

@@ -94,3 +94,35 @@ Changes shipped in v1.4:
   hot-glow term.
 - Lateral CA: edge-weighted, mostly horizontal (cylindrical signature).
 - Final: ±1/255 hash dither kills 8-bit banding in skies/bokeh.
+
+## v1.5 notes — crop model & denoise
+
+- **Crop, not stretch.** Real anamorphic squeeze is an *optical* property of
+  genuinely squeezed captures; applying it to normal spherical footage just
+  stretches pixels (the user's "টেনে যায়া" complaint). The default squeeze is
+  therefore 1.00× (import keeps the original aspect; slider/chips remain for
+  deliberate simulation), stored under a fresh `params_v2` prefs key so stale
+  v1 strings carrying the old squeezed defaults cannot resurrect the haze or
+  the stretch. v1.5 additionally makes
+  crop the primary reframing tool: a normalized rect (x,y,w,h) in displayed-
+  source space, applied by `uCrop` inside the shader BEFORE metadata rotation
+  (so crop survives the v1.4 rotation feature), with the overlay, the preview
+  height, and all three exporters deriving output dimensions from the same
+  rect. WYSIWYG is guaranteed because preview and export run the identical
+  fragment path.
+- **Denoise model.** RAW/high-ISO colour speckle (green/blue) is mostly
+  *chroma* noise. The shader therefore does chroma-only 5-tap cross averaging
+  (channel minus luma, averaged, re-added) guarded by an edge term
+  `1 − clamp(|Δluma|·4, 0, .9)` so edges never smear, plus gentle 0.22-weight
+  luma smoothing for luminance grain. The CPU fallback implements the same
+  kernel (host-tested: an isolated green speckle is pulled to neighbours
+  while a denoise=0 path stays bit-identical to before).
+- **Veil.** The milky look traced to `liftBlacks` default 0.10 raising the
+  entire tone curve floor, compounded by strong default flare/halation/bokeh.
+  Defaults now: lift 0.05, flare 0.40, halation 0.28, bokeh 0.28 — the
+  sliders remain full-range for deliberate looks.
+- **RAW handling.** DNG decodes through BitmapFactory (platform support) with
+  an ImageDecoder (API 28+) fallback; vendor RAWs (CR2/CR3/NEF/ARW/…) get a
+  clear device-support error instead of a crash. A bundled LibRaw was
+  rejected for this release: multi-MB NDK dependency, licence/perf risk, and
+  CI fragility — revisit if DNG coverage proves insufficient.

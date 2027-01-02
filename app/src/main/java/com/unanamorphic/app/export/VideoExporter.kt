@@ -219,15 +219,20 @@ object VideoExporter {
         quality: ExportQuality,
         codecPref: CodecPreference,
         extraRotation: Int = 0,
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
         val effRot = ((info.rotation + extraRotation) % 360 + 360) % 360
         val rotSwap = effRot == 90 || effRot == 270
-        val displayW = (if (rotSwap) info.displayHeight else info.displayWidth)
-            .coerceAtLeast(16)
-        val displayH = (if (rotSwap) info.displayWidth else info.displayHeight)
-            .coerceAtLeast(16)
+        val cw = crop.getOrElse(2) { 1f }.coerceIn(0.05f, 1f)
+        val ch = crop.getOrElse(3) { 1f }.coerceIn(0.05f, 1f)
+        val displayW = Math.round(
+            (if (rotSwap) info.displayHeight else info.displayWidth) * cw
+        ).toInt().coerceAtLeast(16)
+        val displayH = Math.round(
+            (if (rotSwap) info.displayWidth else info.displayHeight) * ch
+        ).toInt().coerceAtLeast(16)
         val fps = info.frameRate.takeIf { it > 0f } ?: 30f
         val maxDim = if (codecPref == CodecPreference.HEVC) 7680 else 4096
         val (wantW, wantH) = NativeBridge.computeOutputSize(
@@ -277,7 +282,7 @@ object VideoExporter {
             try {
                 return exportRenderedWithEncoder(
                     input, info, params, quality, pick, audioOverride, effRot,
-                    isCancelled, onProgress
+                    crop, isCancelled, onProgress
                 )
             } catch (c: ExportCancelled) {
                 throw c
@@ -392,6 +397,7 @@ object VideoExporter {
         pick: EncoderPick,
         audioModeOverride: AudioMode?,
         extraRotation: Int,
+        crop: FloatArray,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
@@ -711,7 +717,8 @@ object VideoExporter {
                                             outW = outW,
                                             outH = outH,
                                             rotation = rotation,
-                                            timeSec = decInfo.presentationTimeUs / 1_000_000f
+                                            timeSec = decInfo.presentationTimeUs / 1_000_000f,
+                                            crop = crop
                                         )
                                         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                                     }

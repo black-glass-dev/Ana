@@ -92,6 +92,17 @@ docs/                      Research, plan, architecture, QA, Play Store guide
 
 ## Status
 
+v1.5: the stretch is gone — the default squeeze is now 1.00× so imported
+media keeps its ORIGINAL aspect (the squeeze slider/chips remain for genuine
+anamorphic simulation), and interactive CROP takes over reframing: crop
+freely inside the frame photo-editor style (drag corners/edges, thirds grid,
+aspect presets, WYSIWYG through the same GPU path in preview and export).
+RAW/high-ISO noise
+reduction (chroma-weighted bilateral denoise in the shader, CPU fallback too)
+plus a softened default look that removes the milky white veil. RAW photo
+import: DNG/others decode via BitmapFactory with an ImageDecoder fallback and
+clear device-support errors.
+
 v1.4: researched effect model (additive streak convolution, highlight-spread
 oval bokeh, warm core-weighted halation, fine dither), full media ROTATION
 (±90° for preview/guides/export), and hold-to-compare Before/After (hold the
