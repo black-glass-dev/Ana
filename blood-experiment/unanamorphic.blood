@@ -1,0 +1,108 @@
+namespace unanamorphic
+
+// Blood port of the Unanamorphic core geometry maths — the same rules as
+// app/src/main/cpp/core/params_core.* and model/LensParams.kt.
+// Pure integer/float functions: no services, no failures. This exercises the
+// subset of Blood that is safe on a pre-alpha compiler (values, tests,
+// expressions) and cross-verifies the documented aspect-ratio cases.
+
+@derive(Copy, Eq, Show)
+pub struct Dims { w: u64, h: u64 }
+
+pub fn even(v: u64) -> u64 {
+    if v % 2 == 0 { v } else { v + 1 }
+}
+
+fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+// LensParams.displayAspect: target framing wins; otherwise source AR x squeeze
+// (de-squeeze widens, squeeze narrows). squeeze is x1000 fixed-point.
+pub fn display_aspect(
+    src_w: u64, src_h: u64,
+    squeeze_x1000: u64, squeeze_mode: u64,
+    target_aspect_x100: u64
+) -> f64 {
+    if target_aspect_x100 > 0 {
+        return target_aspect_x100.to_f64() / 100.0
+    }
+    if src_w == 0 || src_h == 0 {
+        return 16.0 / 9.0
+    }
+    let src_ar = src_w.to_f64() / src_h.to_f64()
+    let s = clamp_f(squeeze_x1000.to_f64() / 1000.0, 0.5, 3.0)
+    if squeeze_mode == 1 { src_ar / s } else { src_ar * s }
+}
+
+// LensParams.computeOutputSize: height preserved, width follows the aspect,
+// even dimensions, aspect-preserving caps.
+pub fn compute_output_size(
+    src_w: u64, src_h: u64,
+    squeeze_x1000: u64, squeeze_mode: u64,
+    target_aspect_x100: u64,
+    max_w: u64, max_h: u64
+) -> Dims {
+    if src_w == 0 || src_h == 0 {
+        return Dims { w: 16, h: 16 }
+    }
+    let ar = display_aspect(src_w, src_h, squeeze_x1000, squeeze_mode, target_aspect_x100)
+    let h = src_h
+    let mut w = (h.to_f64() * ar + 0.5).to_u64()
+    let over_w = max_w > 0 && w > max_w
+    let over_h = max_h > 0 && h > max_h
+    if over_w || over_h {
+        let mut scale = 1.0
+        if over_w {
+            let s = max_w.to_f64() / w.to_f64()
+            if s < scale { scale = s }
+        }
+        if over_h {
+            let s = max_h.to_f64() / h.to_f64()
+            if s < scale { scale = s }
+        }
+        w = (w.to_f64() * scale + 0.5).to_u64()
+    }
+    Dims { w: even(w), h: even(h) }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = compute_output_size(1920, 1080, 1330, 0, 0, 0, 0)
+    std.sys.Stdio.write_out("unanamorphic maths: 1920x1080 @1.33 de-squeeze -> ${d.w}x${d.h}\n")?
+}
+
+test "16:9 de-squeeze 1.33 gives ~2.37:1" {
+    let ar = display_aspect(1920, 1080, 1330, 0, 0)
+    assert ar > 2.36 && ar < 2.38
+}
+
+test "1920x1080 @1.33 -> 2554x1080" {
+    let d = compute_output_size(1920, 1080, 1330, 0, 0, 0, 0)
+    assert d.w == 2554 && d.h == 1080
+}
+
+test "target 2.39 on 1080h -> 2581x1080" {
+    let d = compute_output_size(1920, 1080, 1500, 0, 239, 0, 0)
+    assert d.w == 2581 && d.h == 1080
+}
+
+test "1.5 de-squeeze of 16:9 -> 2.67:1" {
+    let ar = display_aspect(1920, 1080, 1500, 0, 0)
+    assert ar > 2.66 && ar < 2.68
+}
+
+test "squeeze mode narrows" {
+    let wide = display_aspect(1920, 1080, 2000, 0, 0)
+    let narrow = display_aspect(1920, 1080, 2000, 1, 0)
+    assert wide > 3.5 && narrow < 0.9
+}
+
+test "caps scale down preserving aspect" {
+    let d = compute_output_size(1920, 1080, 2000, 0, 0, 2560, 1080)
+    assert d.w <= 2560 && d.h <= 1080 && d.w % 2 == 0 && d.h % 2 == 0
+}
+
+test "even dimensions always" {
+    let d = compute_output_size(1440, 1080, 2000, 0, 0, 0, 0)
+    assert d.w % 2 == 0 && d.h % 2 == 0 && d.w == 2880
+}

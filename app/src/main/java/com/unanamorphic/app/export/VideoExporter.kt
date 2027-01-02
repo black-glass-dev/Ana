@@ -236,35 +236,55 @@ object VideoExporter {
         // oversized bitrates. Query actual VideoCapabilities and adapt so the
         // encoder `configure` SUCCEEDS on the user's hardware instead of
         // failing both codecs — previously the #1 cause of export failures.
+        // Attempt ladder — each attempt is independent and self-contained:
+        //  1. user's codec, capability-matched at the full requested raster
+        //  2. the other codec, capability-matched
+        //  3. the universally-supported "safe profile": H.264-class size
+        //     (≤1920 long edge), 30 fps, ~16 Mbps, audio only if AAC
+        val attempts = LinkedHashMap<String, Pair<EncoderPick, AudioMode?>>()
         val mimeOrder = if (codecPref == CodecPreference.HEVC) {
             listOf(MIME_HEVC, MIME_AVC)
         } else {
             listOf(MIME_AVC, MIME_HEVC)
         }
-        val candidates = mimeOrder.mapNotNull { mime ->
-            pickEncoder(wantW, wantH, fps, wantBitrate, mime)
+        for (mime in mimeOrder) {
+            pickEncoder(wantW, wantH, fps, wantBitrate, mime)?.let { pick ->
+                attempts.putIfAbsent("${pick.codecName}:${pick.width}x${pick.height}", pick to null)
+            }
         }
-        if (candidates.isEmpty()) {
+        val safeLong = maxOf(displayW, displayH)
+        val safeScale = if (safeLong > 1920) 1920.0 / safeLong else 1.0
+        val safeW = evenDown((displayW * safeScale).roundToInt().coerceAtLeast(16))
+        val safeH = evenDown((displayH * safeScale).roundToInt().coerceAtLeast(16))
+        pickEncoder(safeW, safeH, 30f, 16_000_000L, MIME_AVC)?.let { pick ->
+            attempts.putIfAbsent("${pick.codecName}:${pick.width}x${pick.height}:safe", pick to AudioMode.COPY)
+        }
+        if (attempts.isEmpty()) {
             return VideoExportResult(
                 false, null, 0, 0, "", "Rendered", 0, false,
-                "No hardware H.264/HEVC encoder was found on this device."
+                "No usable H.264/HEVC encoder was found on this device."
             )
         }
-        // Prefer an encoder that takes the full requested raster; otherwise
-        // the largest supported one (user's codec order wins ties).
-        val pick = candidates.firstOrNull { !it.scaled } ?: candidates.first()
-        return try {
-            exportRenderedWithEncoder(input, info, params, quality, pick, isCancelled, onProgress)
-        } catch (c: ExportCancelled) {
-            throw c
-        } catch (t: Throwable) {
-            Log.e(TAG, "Rendered export failed", t)
-            VideoExportResult(
-                false, null, 0, 0, "", "Rendered", 0, false,
-                "Rendered export failed: ${t.message ?: t.javaClass.simpleName}. " +
-                    "Try the other codec, Lossless copy, or a shorter clip."
-            )
+        val errors = StringBuilder()
+        for ((pick, audioOverride) in attempts.values) {
+            try {
+                return exportRenderedWithEncoder(
+                    input, info, params, quality, pick, audioOverride,
+                    isCancelled, onProgress
+                )
+            } catch (c: ExportCancelled) {
+                throw c
+            } catch (t: Throwable) {
+                Log.w(TAG, "Encoder attempt ${pick.codecName} ${pick.width}x${pick.height} failed", t)
+                errors.append("${pick.width}×${pick.height}·${pick.codecName}: ")
+                    .append(t.message ?: t.javaClass.simpleName).append("\n")
+            }
         }
+        return VideoExportResult(
+            false, null, 0, 0, "", "Rendered", 0, false,
+            "Rendered export failed on ${attempts.size} encoder attempt(s).\n$errors" +
+                "Try Pass-through copy (no re-encode) or a shorter clip."
+        )
     }
 
     // ---- Encoder capability resolution --------------------------------------
@@ -350,6 +370,7 @@ object VideoExporter {
         params: LensParams,
         quality: ExportQuality,
         pick: EncoderPick,
+        audioModeOverride: AudioMode?,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
@@ -385,7 +406,7 @@ object VideoExporter {
         }
         require(videoTrack >= 0 && videoFormat != null) { "No video track found in the file." }
 
-        val audioExtractor = if (audioTrack >= 0) {
+        val audioExtractor: MediaExtractor? = if (audioTrack >= 0) {
             MediaExtractor().apply {
                 setDataSource(input.path)
                 selectTrack(audioTrack)
@@ -394,7 +415,7 @@ object VideoExporter {
         extractor.selectTrack(videoTrack)
 
         val audioMime = audioFormat?.getString(MediaFormat.KEY_MIME)
-        val audioMode = when {
+        val audioMode = audioModeOverride ?: when {
             audioFormat == null || audioExtractor == null -> AudioMode.NONE
             audioMime == MIME_AAC -> AudioMode.COPY
             else -> AudioMode.TRANSCODE
@@ -511,6 +532,10 @@ object VideoExporter {
             ) { "eglMakeCurrent failed" }
             GLES20.glViewport(0, 0, outW, outH)
             lens.init()
+            check(lens.available) {
+                "This device's GPU rejected the lens shader, so the lens look " +
+                    "cannot be rendered here. Use Pass-through copy (no re-encode)."
+            }
 
             // Decoder -> SurfaceTexture (OES). The frame-availability
             // listener is registered once from a HandlerThread (has a
@@ -574,6 +599,7 @@ object VideoExporter {
             var audioInputDone = audioMode == AudioMode.NONE
             var audioDecoderEos = false
             var audioEncoderEos = false
+            var latchTimeouts = 0
             var firstVideoPtsUs = -1L
             var firstAudioPtsUs = -1L
             var lastVideoOutPtsUs = -1L
@@ -640,24 +666,31 @@ object VideoExporter {
                                 val latch = CountDownLatch(1)
                                 frameLatch.set(latch)
                                 dec.releaseOutputBuffer(outIdx, true)
-                                if (latch.await(5, TimeUnit.SECONDS)) {
-                                    decoderSurfaceTexture?.updateTexImage()
-                                    decoderSurfaceTexture?.getTransformMatrix(texMatrix)
-                                    lens.draw(
-                                        texture = oesIds[0],
-                                        useExternal = true,
-                                        texMatrix = texMatrix,
-                                        params = params,
-                                        displayW = displayW,
-                                        displayH = displayH,
-                                        outW = outW,
-                                        outH = outH,
-                                        rotation = rotation,
-                                        timeSec = decInfo.presentationTimeUs / 1_000_000f
-                                    )
-                                    // PTS: encoder stamps surface frames; the drain
-                                    // loop enforces monotonic muxer timestamps.
-                                    EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                                val signalled = latch.await(2, TimeUnit.SECONDS)
+                                // Some devices never fire SurfaceTexture frame
+                                // callbacks on a foreign HandlerThread. After two
+                                // timeouts we stop waiting and present the frame
+                                // anyway — updateTexImage without a fresh frame is
+                                // a harmless no-op, and the encoder keeps fed.
+                                if (signalled) latchTimeouts = 0 else latchTimeouts++
+                                if (signalled || latchTimeouts >= 2) {
+                                    runCatching {
+                                        decoderSurfaceTexture?.updateTexImage()
+                                        decoderSurfaceTexture?.getTransformMatrix(texMatrix)
+                                        lens.draw(
+                                            texture = oesIds[0],
+                                            useExternal = true,
+                                            texMatrix = texMatrix,
+                                            params = params,
+                                            displayW = displayW,
+                                            displayH = displayH,
+                                            outW = outW,
+                                            outH = outH,
+                                            rotation = rotation,
+                                            timeSec = decInfo.presentationTimeUs / 1_000_000f
+                                        )
+                                        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                                    }
                                 }
                             }
                         }
@@ -840,7 +873,9 @@ object VideoExporter {
                 if (madeProgress) idleRounds = 0 else idleRounds++
                 if (idleRounds > 2000) {
                     throw IllegalStateException(
-                        "Export stalled (codec pump timeout). Try a shorter clip or H.264."
+                        "Export stalled (codec pump idle ${idleRounds} rounds; " +
+                            "encoder=${pick.codecName}, latchTimeouts=$latchTimeouts). " +
+                            "Try a shorter clip, or Pass-through copy."
                     )
                 }
                 val now = System.currentTimeMillis()

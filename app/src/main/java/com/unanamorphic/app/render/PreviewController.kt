@@ -12,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
+import android.view.TextureView
+import android.view.View
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -43,6 +45,8 @@ import javax.microedition.khronos.opengles.GL10
 class PreviewController(
     private val appContext: Context,
     val glView: GLSurfaceView,
+    /** Direct (non-GL) video view — the guaranteed-visible fallback path. */
+    private val directView: TextureView,
     private val listener: Listener
 ) : GLSurfaceView.Renderer {
 
@@ -81,6 +85,14 @@ class PreviewController(
 
     @Volatile
     private var lastError: String? = null
+
+    /**
+     * True after the watchdog fell back to rendering the video straight into
+     * the TextureView (no lens effects). Guarantees the user ALWAYS sees the
+     * footage even if this device's GL/OES chain never presents a frame.
+     */
+    @Volatile
+    private var directMode: Boolean = false
 
     // ---------------------------------------------------------------- state
     private var surfaceTexture: SurfaceTexture? = null
@@ -133,6 +145,13 @@ class PreviewController(
         pendingW = srcW
         pendingH = srcH
         playerStateText = "opening"
+        // While video plays, render continuously: updateTexImage then runs
+        // every vsync even if a device's frame-available callbacks never
+        // fire — the difference between a live preview and a black one.
+        glView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        if (directMode) {
+            glView.post { directView.visibility = View.VISIBLE }
+        }
         // Player work always happens on the main thread.
         glView.post { attachVideo(file, resetMedia = true) }
         glView.requestRender()
@@ -147,7 +166,11 @@ class PreviewController(
         attachedVideo = null
         pendingBitmap = bitmap
         lastImageBitmap = bitmap
-        glView.post { runCatching { exoPlayer?.pause() } }
+        glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        glView.post {
+            runCatching { exoPlayer?.pause() }
+            directView.visibility = View.GONE
+        }
         glView.requestRender()
         refreshStatus()
     }
@@ -157,7 +180,11 @@ class PreviewController(
         attachedVideo = null
         pendingBitmap = null
         lastImageBitmap = null
-        glView.post { runCatching { exoPlayer?.pause() } }
+        glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        glView.post {
+            runCatching { exoPlayer?.pause() }
+            directView.visibility = View.GONE
+        }
         glView.requestRender()
         refreshStatus()
     }
@@ -223,6 +250,28 @@ class PreviewController(
 
     // ------------------------------------------------------------- internal
 
+    /**
+     * Watchdog fallback: hand the video to the plain TextureView so playback
+     * is ALWAYS visible. Effects are disabled in this mode; the status chip
+     * and Share diagnostics carry the reason back to development.
+     */
+    fun enableDirectVideo(reason: String) {
+        if (directMode) return
+        directMode = true
+        playerStateText = "$playerStateText · direct view"
+        lastError = "GL preview showed no frames — switched to direct view ($reason)"
+        glView.post {
+            runCatching {
+                exoPlayer?.setVideoTextureView(directView)
+                directView.visibility = View.VISIBLE
+            }
+        }
+        refreshStatus()
+        glView.requestRender()
+    }
+
+    fun isDirectMode(): Boolean = directMode
+
     /** Must run on the main thread. */
     private fun attachVideo(file: File, resetMedia: Boolean) {
         val st = surfaceTexture
@@ -233,9 +282,13 @@ class PreviewController(
         }
         val p = exoPlayer ?: createPlayer()
         exoPlayer = p
-        // media3 outputs to a Surface; wrapping our SurfaceTexture keeps the
-        // GL-consumer side (updateTexImage on the GL thread) unchanged.
-        runCatching { p.setVideoSurface(Surface(st)) }
+        if (directMode) {
+            runCatching { p.setVideoTextureView(directView) }
+        } else {
+            // media3 outputs to a Surface; wrapping our SurfaceTexture keeps
+            // the GL-consumer side (updateTexImage on the GL thread) unchanged.
+            runCatching { p.setVideoSurface(Surface(st)) }
+        }
         if (resetMedia) {
             p.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
             p.prepare()
@@ -313,6 +366,7 @@ class PreviewController(
 
     fun refreshStatus() {
         statusText = buildString {
+            if (directMode) append("DIRECT VIEW (no lens) · ")
             append(lens.modeName)
             append(" · ").append(framesDrawn).append(" frames")
             append(" · ").append(playerStateText)
@@ -368,8 +422,9 @@ class PreviewController(
         imageTextureId = 0
         if (mode == Mode.IMAGE) pendingBitmap = lastImageBitmap
 
-        // Re-bind the player to the new surface (main thread).
-        if (mode == Mode.VIDEO && attachedVideo != null) {
+        // Re-bind the player to the new surface (main thread) — unless the
+        // direct TextureView path is active (it survives context recreation).
+        if (mode == Mode.VIDEO && attachedVideo != null && !directMode) {
             val file = attachedVideo
             glView.post {
                 if (file != null) attachVideo(file, resetMedia = false)
@@ -401,6 +456,7 @@ class PreviewController(
         val timeSec = (SystemClock.uptimeMillis() % 60_000L) / 1000f
         when (mode) {
             Mode.VIDEO -> {
+                if (directMode) return  // TextureView is showing the video
                 val st = surfaceTexture ?: return
                 runCatching {
                     st.updateTexImage()

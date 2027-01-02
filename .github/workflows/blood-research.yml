@@ -1,0 +1,55 @@
+name: Blood language research (experimental, non-blocking)
+
+# Research job for the "Blood" systems language (anomalyco/blood, pre-alpha).
+# It cross-verifies the app's anamorphic geometry maths in Blood.
+# NEVER blocks the main APK build: job-level continue-on-error.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "blood-experiment/**"
+      - ".github/workflows/blood-research.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  blood-maths:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood (upstream installer from GitHub)
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain check
+        run: |
+          blood --version || true
+          clang --version | head -1 || true
+
+      - name: Run the maths port (check + test + run)
+        run: |
+          cd blood-experiment
+          blood new unanamorphic
+          cd unanamorphic
+          # Drop the generated sample source, keep the manifest.
+          find . -maxdepth 1 -name '*.blood' ! -name 'package.blood' -delete
+          cp ../unanamorphic.blood .
+          {
+            echo "## Blood experiment results"
+            echo '```'
+            blood check || true
+            blood test || true
+            blood run || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Outcome
+        if: always()
+        run: echo "Blood experiment finished (non-blocking by design)."

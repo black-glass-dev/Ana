@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.view.Gravity
+import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.EditText
@@ -87,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var timeLabel: TextView
     private lateinit var mediaInfoLabel: TextView
     private lateinit var statusChip: TextView
+    private lateinit var directVideoView: TextureView
     private lateinit var presetNameLabel: TextView
     private lateinit var guidesBtn: TextView
 
@@ -105,6 +107,9 @@ class MainActivity : AppCompatActivity() {
     private var squeezeChips = HashMap<TextView, Float>()
     private var guidesOn = true
     private var lastExportError: String? = null
+    private var lastFramesSeen = 0L
+    private var blackFramesSec = 0f
+    private var fallbackAnnounced = false
     private var heightSpring: SpringValue? = null
     private var playStyledPlaying: Boolean? = null
     private var scrubbing = false
@@ -132,10 +137,54 @@ class MainActivity : AppCompatActivity() {
             updateTransport()
             if (::statusChip.isInitialized) {
                 preview?.refreshStatus()
-                statusChip.text = preview?.statusText ?: "engine unavailable"
+                val st = preview?.statusText ?: "engine unavailable"
+                statusChip.text = st
+                statusChip.setTextColor(
+                    when {
+                        st.contains("UNAVAILABLE") || st.contains("⚠") ->
+                            0xFFFF6B6B.toInt()
+                        st.contains("FALLBACK") || st.contains("DIRECT VIEW") ->
+                            0xFFFFC24B.toInt()
+                        else -> 0xFF9FB6D0.toInt()
+                    }
+                )
             }
+            runPreviewWatchdog()
             if (!isFinishing && !isDestroyed) mainHandler.postDelayed(this, 250L)
         }
+    }
+
+    /**
+     * If a video is PLAYING (audio advancing) but the GL pipeline has drawn
+     * zero frames for 3 s, switch to the direct TextureView so the footage
+     * is always visible. The lens effects stay disabled until the GL path
+     * is fixed — the status chip and diagnostics make that state explicit.
+     */
+    private fun runPreviewWatchdog() {
+        if (current !is CurrentMedia.Video) return
+        val p = preview ?: return
+        if (p.isDirectMode()) return
+        val frames = p.framesDrawn
+        if (p.isPlaying() && frames == lastFramesSeen) {
+            blackFramesSec += 0.25f
+            if (blackFramesSec >= 3f) {
+                blackFramesSec = 0f
+                triggerDirectFallback()
+            }
+        } else {
+            blackFramesSec = 0f
+        }
+        lastFramesSeen = frames
+    }
+
+    private fun triggerDirectFallback() {
+        if (fallbackAnnounced) return
+        fallbackAnnounced = true
+        val reason = preview?.statusText?.take(60) ?: "no GL frames"
+        preview?.enableDirectVideo(reason)
+        toast("Lens engine is not rendering on this device — video shown directly " +
+            "without effects. Please use Lens tab → Share diagnostics so the " +
+            "effects path can be fixed for your GPU.")
     }
 
     // ------------------------------------------------------------- lifecycle
@@ -145,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         loadPrefs()
         setContentView(buildUi())
         try {
-        preview = PreviewController(this, glView, object : PreviewController.Listener {
+        preview = PreviewController(this, glView, directVideoView, object : PreviewController.Listener {
             override fun onPrepared(durationMs: Long) {
                 runOnUiThread {
                     seekTransport.max = 1000
@@ -290,6 +339,16 @@ class MainActivity : AppCompatActivity() {
         glView = android.opengl.GLSurfaceView(this)
         playerBox.addView(
             glView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        // Guaranteed-visible video fallback path (shown only if the GL lens
+        // pipeline fails to present frames on this device — see watchdog).
+        directVideoView = TextureView(this).apply { visibility = View.GONE }
+        playerBox.addView(
+            directVideoView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1217,6 +1276,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
         col.addView(Ui.label(this, "Export", 18f, UiColors.textHi, bold = true))
+        lastExportError?.let {
+            col.addView(Ui.hintText(this, "Previous attempt failed: $it").apply {
+                setTextColor(0xFFFFC24B.toInt())
+            })
+        }
         col.addView(
             Ui.hintText(
                 this,
@@ -1278,9 +1342,10 @@ class MainActivity : AppCompatActivity() {
                     noteLabel.text = "Lens pixels are rendered, then hardware-encoded. " +
                         "Audio is copied untouched when it's AAC."
                 } else {
-                    outputLabel.text = "→ ${info.storedWidth}×${info.storedHeight} · stream copy"
-                    noteLabel.text = "Bit-identical streams — zero quality loss, no re-encode. " +
-                        "Original geometry/codec preserved; lens effects are NOT baked in."
+                    outputLabel.text = "→ ${info.storedWidth}×${info.storedHeight} · bit-exact stream copy"
+                    noteLabel.text = "This mode NEVER changes pixels: original streams are copied " +
+                        "1:1 (zero quality loss, no re-encode) and NO lens effects are baked in. " +
+                        "For the anamorphic look choose \"Rendered\"."
                 }
             } else {
                 val (ow, oh) = NativeBridge.computeOutputSize(
@@ -1300,7 +1365,11 @@ class MainActivity : AppCompatActivity() {
             val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             col.addView(modeRow)
             lateinit var modeChips: MutableList<TextView>
-            modeChips = pillRow(modeRow, listOf("Rendered · bake lens", "Lossless copy"), 0) { idx ->
+            modeChips = pillRow(
+                modeRow,
+                listOf("Rendered · bake lens look", "Pass-through copy · NO lens"),
+                0
+            ) { idx ->
                 modeRendered = idx == 0
                 renderedOptions.visibility = if (modeRendered) View.VISIBLE else View.GONE
                 refreshOutput()

@@ -92,6 +92,14 @@ docs/                      Research, plan, architecture, QA, Play Store guide
 
 ## Status
 
+v1.3: guaranteed-visible preview (watchdog falls back to a direct
+TextureView if a device's GL/OES chain never presents frames — the lens
+effects stay honest about being disabled via the status chip), continuous
+render while video plays, multi-attempt export ladder ending in a
+universally-supported safe profile, pass-through copy clearly labelled
+"NO lens". Experimental Blood-language maths cross-verification job added
+(non-blocking CI; see docs/BLOOD-RESEARCH.md).
+
 v1.2: full pipeline QA pass. Fixed the field-reported "black preview":
 the EGL context is now treated as disposable — every `onSurfaceCreated`
 rebuilds the texture/SurfaceTexture/shaders and re-binds the player
