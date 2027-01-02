@@ -11,6 +11,7 @@ import android.opengl.GLUtils
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Surface
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -232,7 +233,9 @@ class PreviewController(
         }
         val p = exoPlayer ?: createPlayer()
         exoPlayer = p
-        runCatching { p.setVideoSurfaceTexture(st) }
+        // media3 outputs to a Surface; wrapping our SurfaceTexture keeps the
+        // GL-consumer side (updateTexImage on the GL thread) unchanged.
+        runCatching { p.setVideoSurface(Surface(st)) }
         if (resetMedia) {
             p.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
             p.prepare()
