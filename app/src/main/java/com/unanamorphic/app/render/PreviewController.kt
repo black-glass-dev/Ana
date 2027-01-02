@@ -3,13 +3,21 @@ package com.unanamorphic.app.render
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
-import android.media.MediaPlayer
+import android.net.Uri
 import android.opengl.GLES20
 import android.opengl.GLES11Ext
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
-import android.view.Surface
+import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import com.unanamorphic.app.model.LensParams
 import java.io.File
 import javax.microedition.khronos.egl.EGLConfig
@@ -18,13 +26,21 @@ import javax.microedition.khronos.opengles.GL10
 /**
  * Live lens player surface.
  *
- * Video: MediaPlayer → SurfaceTexture (external OES) → [LensGL] → screen.
+ * Video: ExoPlayer (Media3) → SurfaceTexture (external OES) → [LensGL] → screen.
  * Image: Bitmap → 2D texture → [LensGL] → screen.
  * Both honour the same [LensParams]; frame-available signals drive
  * `RENDERMODE_WHEN_DIRTY` so an idle player costs no GPU.
+ *
+ * ── v1.2 hardening — root cause of the field "black preview" report ──────────
+ * Android destroys the EGL context whenever this surface goes away — which
+ * happens EVERY time the system file picker opens for an import. The old code
+ * created its texture/shaders once and reused those (now dead) handles after
+ * the context was recreated → permanently black preview, invisible playback,
+ * sliders with no effect. Everything GL-owned is now rebuilt on EVERY
+ * [onSurfaceCreated], and the player is re-bound to the fresh surface.
  */
 class PreviewController(
-    context: Context,
+    private val appContext: Context,
     val glView: GLSurfaceView,
     private val listener: Listener
 ) : GLSurfaceView.Renderer {
@@ -44,6 +60,38 @@ class PreviewController(
     var mode: Mode = Mode.NONE
         private set
 
+    // ---------------------------------------------------------- diagnostics
+    /** GPU driver string (captured with the context current). */
+    @Volatile
+    var glRenderer: String = "not yet initialised"
+        private set
+
+    @Volatile
+    var framesDrawn: Long = 0
+        private set
+
+    /** One-line live status surfaced on the player + in Share diagnostics. */
+    @Volatile
+    var statusText: String = "engine starting"
+        private set
+
+    @Volatile
+    private var playerStateText: String = "idle"
+
+    @Volatile
+    private var lastError: String? = null
+
+    // ---------------------------------------------------------------- state
+    private var surfaceTexture: SurfaceTexture? = null
+    private var oesTextureId: Int = 0
+    private var imageTextureId: Int = 0
+    private var pendingBitmap: Bitmap? = null
+    private var lastImageBitmap: Bitmap? = null
+    private var attachedVideo: File? = null
+    private var attachedRotation: Int = 0
+    private var pendingW: Int = 16
+    private var pendingH: Int = 9
+
     @Volatile
     private var rotation: Int = 0
 
@@ -53,30 +101,22 @@ class PreviewController(
     @Volatile
     private var srcH: Int = 9
 
-    private var surfaceTexture: SurfaceTexture? = null
-    private var oesTextureId: Int = 0
-    private var imageTextureId: Int = 0
-    private var pendingBitmap: Bitmap? = null
-    private var pendingVideo: File? = null
-    private var pendingRotation: Int = 0
-    private var pendingW: Int = 16
-    private var pendingH: Int = 9
-
     private val texMatrix = FloatArray(16)
     private val lens = LensGL()
     private var viewW: Int = 2
     private var viewH: Int = 2
+
+    @Volatile
     private var glReady: Boolean = false
 
-    private var player: MediaPlayer? = null
-    private var playerSurface: Surface? = null
-    private var wantsPlaying: Boolean = false
+    private var exoPlayer: ExoPlayer? = null
 
     init {
         glView.setEGLContextClientVersion(2)
         glView.setRenderer(this)
         glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
         glView.isFocusable = false
+        refreshStatus()
     }
 
     // ------------------------------------------------------------------ API
@@ -87,16 +127,15 @@ class PreviewController(
         srcW = displayW.coerceAtLeast(2)
         srcH = displayH.coerceAtLeast(2)
         pendingBitmap = null
-        pendingVideo = file
-        pendingRotation = rotation
+        attachedVideo = file
+        attachedRotation = rotation
         pendingW = srcW
         pendingH = srcH
-        val st = surfaceTexture
-        if (st != null) {
-            attachPlayer(file, st)
-        }
-        // else: onSurfaceCreated will attach when the texture exists.
+        playerStateText = "opening"
+        // Player work always happens on the main thread.
+        glView.post { attachVideo(file, resetMedia = true) }
         glView.requestRender()
+        refreshStatus()
     }
 
     fun loadImage(bitmap: Bitmap, rotation: Int = 0) {
@@ -104,150 +143,245 @@ class PreviewController(
         this.rotation = rotation
         srcW = bitmap.width.coerceAtLeast(2)
         srcH = bitmap.height.coerceAtLeast(2)
-        pendingVideo = null
+        attachedVideo = null
         pendingBitmap = bitmap
-        pausePlayer()
+        lastImageBitmap = bitmap
+        glView.post { runCatching { exoPlayer?.pause() } }
         glView.requestRender()
+        refreshStatus()
     }
 
     fun clear() {
         mode = Mode.NONE
-        pendingVideo = null
+        attachedVideo = null
         pendingBitmap = null
-        pausePlayer()
+        lastImageBitmap = null
+        glView.post { runCatching { exoPlayer?.pause() } }
         glView.requestRender()
+        refreshStatus()
     }
 
     fun requestRedraw() = glView.requestRender()
 
     fun play() {
-        wantsPlaying = true
-        val p = player ?: return
-        runCatching { if (!p.isPlaying) p.start() }
+        glView.post { runCatching { exoPlayer?.play() } }
+        glView.requestRender()
     }
 
     fun pause() {
-        wantsPlaying = false
-        pausePlayer()
-    }
-
-    private fun pausePlayer() {
-        runCatching { if (player?.isPlaying == true) player?.pause() }
+        glView.post { runCatching { exoPlayer?.pause() } }
+        glView.requestRender()
     }
 
     fun seekTo(ms: Long) {
-        val p = player ?: return
-        runCatching {
-            val dur = p.duration.toLong()
-            val target = ms.coerceIn(0L, if (dur > 0) dur else ms)
-            p.seekTo(target.toInt())
+        glView.post {
+            runCatching {
+                val p = exoPlayer ?: return@post
+                val dur = p.duration
+                val target = if (dur != C.TIME_UNSET && dur > 0) ms.coerceIn(0L, dur) else ms
+                p.seekTo(target)
+            }
         }
         glView.requestRender()
     }
 
-    fun currentPositionMs(): Long = runCatching { player?.currentPosition?.toLong() ?: 0L }
+    fun currentPositionMs(): Long = runCatching { exoPlayer?.currentPosition ?: 0L }
         .getOrDefault(0L)
 
-    fun durationMs(): Long = runCatching { player?.duration?.toLong() ?: 0L }.getOrDefault(0L)
+    fun durationMs(): Long = runCatching {
+        val d = exoPlayer?.duration ?: 0L
+        if (d == C.TIME_UNSET) 0L else d
+    }.getOrDefault(0L)
 
     fun stepFrame(deltaMs: Long) {
-        val wasPlaying = player?.isPlaying == true
-        pausePlayer()
-        val next = (currentPositionMs() + deltaMs).coerceAtLeast(0L)
-        seekTo(next)
-        if (wasPlaying) wantsPlaying = true
+        val wasPlaying = isPlaying()
+        pause()
+        seekTo((currentPositionMs() + deltaMs).coerceAtLeast(0L))
+        if (wasPlaying) play()
     }
 
-    fun isPlaying(): Boolean = runCatching { player?.isPlaying == true }.getOrDefault(false)
+    fun isPlaying(): Boolean = runCatching { exoPlayer?.isPlaying == true }
+        .getOrDefault(false)
+
+    fun onActivityPause() {
+        runCatching { glView.onPause() }
+        runCatching { exoPlayer?.pause() }
+    }
+
+    fun onActivityResume() {
+        runCatching { glView.onResume() }
+        glView.requestRender()
+    }
 
     fun releasePlayer() {
-        runCatching { player?.release() }
-        runCatching { playerSurface?.release() }
-        player = null
-        playerSurface = null
+        runCatching {
+            val p = exoPlayer ?: return
+            surfaceTexture?.let { st -> runCatching { p.clearVideoSurfaceTexture(st) } }
+            p.release()
+        }
+        exoPlayer = null
     }
 
     // ------------------------------------------------------------- internal
 
-    private fun attachPlayer(file: File, st: SurfaceTexture) {
-        pendingVideo = null
-        val p = player ?: MediaPlayer().also { player = it }
-        runCatching {
-            p.reset()
-            p.setDataSource(file.path)
-            playerSurface?.release()
-            val surface = Surface(st)
-            playerSurface = surface
-            p.setSurface(surface)
-            p.isLooping = false
-            p.setOnPreparedListener {
-                it.seekTo(0)
-                glView.requestRender()
-                listener.onPrepared(it.duration.toLong())
-                if (wantsPlaying) runCatching { it.start() }
-            }
-            p.setOnVideoSizeChangedListener { _, w, h ->
-                if (w > 0 && h > 0) {
-                    val swapped = pendingRotation == 90 || pendingRotation == 270
-                    srcW = if (swapped) h else w
-                    srcH = if (swapped) w else h
+    /** Must run on the main thread. */
+    private fun attachVideo(file: File, resetMedia: Boolean) {
+        val st = surfaceTexture
+        if (st == null) {
+            // Surface not ready yet — onSurfaceCreated will rebind.
+            attachedVideo = file
+            return
+        }
+        val p = exoPlayer ?: createPlayer()
+        exoPlayer = p
+        runCatching { p.setVideoSurfaceTexture(st) }
+        if (resetMedia) {
+            p.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            p.prepare()
+            p.playWhenReady = true
+            playerStateText = "preparing"
+        } else if (p.playbackState == Player.STATE_IDLE) {
+            p.prepare()
+            p.playWhenReady = true
+            playerStateText = "preparing"
+        }
+        refreshStatus()
+        glView.requestRender()
+    }
+
+    private fun createPlayer(): ExoPlayer {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        val p = ExoPlayer.Builder(appContext)
+            .setAudioAttributes(attrs, /* handleAudioFocus= */ true)
+            .build()
+        p.repeatMode = Player.REPEAT_MODE_OFF
+        p.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                playerStateText = when (state) {
+                    Player.STATE_IDLE -> "idle"
+                    Player.STATE_BUFFERING -> "buffering"
+                    Player.STATE_READY -> "ready"
+                    else -> "ended"
                 }
+                if (state == Player.STATE_READY) {
+                    val d = p.duration
+                    listener.onPrepared(if (d != C.TIME_UNSET && d > 0) d else 0L)
+                }
+                if (state == Player.STATE_ENDED) listener.onPositionHint()
+                refreshStatus()
                 glView.requestRender()
             }
-            p.setOnCompletionListener {
-                wantsPlaying = false
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                refreshStatus()
                 glView.requestRender()
-                listener.onPositionHint()
             }
-            p.setOnErrorListener { _, what, extra ->
-                listener.onError("Playback failed (error $what/$extra). Try exporting a still frame, or another file.")
-                true
+
+            override fun onRenderedFirstFrame() {
+                glView.requestRender()
             }
-            p.prepareAsync()
-        }.onFailure { t ->
-            listener.onError("Could not open this video: ${t.message}")
+
+            override fun onPlayerError(error: PlaybackException) {
+                lastError = readableError(error)
+                listener.onError(lastError ?: "Playback failed")
+                refreshStatus()
+                glView.requestRender()
+            }
+        })
+        return p
+    }
+
+    private fun readableError(e: PlaybackException): String {
+        val base = when (e.errorCode) {
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "Video file not found"
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "No permission to read the video"
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "Could not read the video file"
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
+                "This video's format isn't decodable on this device"
+            else -> "Playback failed"
+        }
+        return "$base (${e.errorCodeName})"
+    }
+
+    fun refreshStatus() {
+        statusText = buildString {
+            append(lens.modeName)
+            append(" · ").append(framesDrawn).append(" frames")
+            append(" · ").append(playerStateText)
+            lastError?.let { append(" · ⚠ ").append(it.take(72)) }
         }
     }
 
     // --------------------------------------------------------- GLSurfaceView
 
+    /**
+     * Runs on the GL thread with a FRESH context — rebuild every GL object.
+     * Never throws: a failure here must not take the app down.
+     */
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
       try {
-        lens.init()
         glReady = true
         GLES20.glClearColor(0.02f, 0.02f, 0.03f, 1f)
+        glRenderer = runCatching {
+            GLES20.glGetString(GLES20.GL_RENDERER)?.take(60) ?: "GL ES 2.0"
+        }.getOrDefault("GL ES 2.0")
 
-        if (surfaceTexture == null) {
-            val ids = IntArray(1)
-            GLES20.glGenTextures(1, ids, 0)
-            oesTextureId = ids[0]
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-            GLES20.glTexParameterf(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR.toFloat()
-            )
-            GLES20.glTexParameterf(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR.toFloat()
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE
-            )
-            val st = SurfaceTexture(oesTextureId)
-            surfaceTexture = st
-            // Listener must be registered from a thread with a Looper (main).
+        // Programs belong to this context — always recompile.
+        runCatching { lens.release() }
+        lens.init()
+
+        // Fresh external texture + SurfaceTexture for this context.
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        oesTextureId = ids[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glTexParameterf(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR.toFloat()
+        )
+        GLES20.glTexParameterf(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR.toFloat()
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE
+        )
+        val st = SurfaceTexture(oesTextureId)
+        surfaceTexture = st
+        // Explicit main-thread Handler: requestRender() is thread-safe, and a
+        // Handler is required on every Android level for this callback.
+        st.setOnFrameAvailableListener(
+            { glView.requestRender() },
+            Handler(Looper.getMainLooper())
+        )
+
+        // Old image texture belongs to the dead context — re-upload.
+        imageTextureId = 0
+        if (mode == Mode.IMAGE) pendingBitmap = lastImageBitmap
+
+        // Re-bind the player to the new surface (main thread).
+        if (mode == Mode.VIDEO && attachedVideo != null) {
+            val file = attachedVideo
             glView.post {
-                runCatching {
-                    st.setOnFrameAvailableListener { glView.requestRender() }
-                }
+                if (file != null) attachVideo(file, resetMedia = false)
             }
-            pendingVideo?.let { attachPlayer(it, st) }
         }
+        refreshStatus()
+        glView.requestRender()
       } catch (t: Throwable) {
         // A dead GL thread must never take the whole app down with it.
-        android.util.Log.e("PreviewController", "onSurfaceCreated failed (continuing)", t)
+        Log.e("PreviewController", "onSurfaceCreated failed (continuing)", t)
         glReady = false
+        lastError = "GL init failed: ${t.message ?: t.javaClass.simpleName}"
+        refreshStatus()
       }
     }
 
@@ -283,6 +417,7 @@ class PreviewController(
                     rotation = rotation,
                     timeSec = timeSec
                 )
+                framesDrawn++
             }
             Mode.IMAGE -> {
                 pendingBitmap?.let { bmp ->
@@ -323,6 +458,7 @@ class PreviewController(
                         rotation = rotation,
                         timeSec = timeSec
                     )
+                    framesDrawn++
                 }
             }
             Mode.NONE -> Unit
@@ -332,6 +468,8 @@ class PreviewController(
         if (!drawFrameLogged) {
             drawFrameLogged = true
             android.util.Log.e("PreviewController", "onDrawFrame failed", t)
+            lastError = "draw error: ${t.message ?: t.javaClass.simpleName}"
+            refreshStatus()
         }
       }
     }

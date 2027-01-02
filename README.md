@@ -92,12 +92,16 @@ docs/                      Research, plan, architecture, QA, Play Store guide
 
 ## Status
 
-v1.1: CI builds debug + release APKs; **on-device QA by the owner is the
-next step** (see checklist). Hardened startup (fallback shader path, crash
-reporter + in-app diagnostics sharing), Apple-style spring-physics UI
-animations, grouped settings cards, "Open with Unanamorphic" intent filters.
-Stack: Kotlin · minSdk 26 · compile/target SDK 35 ·
-ABIs arm64-v8a / armeabi-v7a / x86_64.
+v1.2: full pipeline QA pass. Fixed the field-reported "black preview":
+the EGL context is now treated as disposable — every `onSurfaceCreated`
+rebuilds the texture/SurfaceTexture/shaders and re-binds the player
+(the file picker destroys the surface, which previously killed the preview).
+Playback upgraded to **Media3 ExoPlayer** (instant first frame + auto-play on
+import, precise error reporting). Video export now **queries the device
+encoder's real capabilities** and adapts size/fps/bitrate instead of failing.
+Spring-physics UI, status chip (shader mode · frames · player state · errors),
+crash reporter + in-app diagnostics sharing. Stack: Kotlin · minSdk 26 ·
+compile/target SDK 35 · ABIs arm64-v8a / armeabi-v7a / x86_64.
 
 ## License
 

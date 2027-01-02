@@ -12,7 +12,7 @@
 | `cpp/jni_bridge.cpp` | Thin JNI exports over `cpp/core` |
 | `render/Shaders.kt` | GLSL ES 2.0 sources (2D + external‑OES variants from one body) |
 | `render/LensGL.kt` | Program/quad/FBO helpers; one draw routine for screen, encoder surface, image FBO |
-| `render/PreviewController.kt` | `GLSurfaceView` renderer + `MediaPlayer`→`SurfaceTexture` video, bitmap‑texture image mode, frame‑available signalling |
+| `render/PreviewController.kt` | `GLSurfaceView` renderer + Media3 ExoPlayer→`SurfaceTexture` video, bitmap‑texture image mode, frame‑available signalling. **Rebuilds every GL object on every `onSurfaceCreated`** — the EGL context is destroyed whenever the surface goes away (e.g. while the file picker is open), and reusing dead handles made the preview permanently black in the field |
 | `export/VideoExporter.kt` | Mode L remux + Mode R decode→GL→encode→mux pump, audio copy/transcode, progress + cancel |
 | `export/ImageExporter.kt` | Full‑res decode → GL FBO → PNG/JPEG (CPU fallback path declared) |
 | `util/MediaProbe.kt` | Track/format/rotation/bitrate probing (`MediaExtractor`/`Retriever`) |
@@ -37,7 +37,7 @@ Native core ──▶ computeOutputSize() backs all exporters (Kotlin mirror for
 - **GLSL ES 2.0** (`GL_OES_texture_external` for camera/decoder surfaces) for
   maximum device coverage; no ES 3.0 requirement. Two sampler variants are
   generated from a single body string to prevent drift.
-- **Rotation handled in‑shader** (`uRotation`): MediaPlayer does not rotate
+- **Rotation handled in‑shader** (`uRotation`): the decoder surface is not rotated
   into a plain Surface reliably; the sampler warp normalises it. Export uses
   the same warp, so exported pixels are already upright (muxer orientation
   hint cleared to avoid double rotation — see exporter).

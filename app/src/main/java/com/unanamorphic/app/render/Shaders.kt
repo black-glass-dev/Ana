@@ -17,6 +17,14 @@ package com.unanamorphic.app.render
  */
 object Shaders {
 
+    /** highp in fragment shaders is NOT guaranteed on every GLES2 GPU. */
+    private val precisionDecl: String =
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" +
+        "precision highp float;\n" +
+        "#else\n" +
+        "precision mediump float;\n" +
+        "#endif\n"
+
     val vertex: String = """
         attribute vec4 aPosition;
         attribute vec2 aTexCoord;
@@ -244,13 +252,13 @@ object Shaders {
     /** Fragment shader sampling an external (OES) texture — decoder surfaces. */
     val fragmentOes: String =
         "#extension GL_OES_texture_external : require\n" +
-            "precision highp float;\n" +
+            precisionDecl +
             "uniform samplerExternalOES uTex;\n" +
             fragmentBody
 
     /** Fragment shader sampling a regular 2D texture — bitmaps / images. */
     val fragment2d: String =
-        "precision highp float;\n" +
+        precisionDecl +
             "uniform sampler2D uTex;\n" +
             fragmentBody
 

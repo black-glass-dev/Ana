@@ -3,6 +3,7 @@ package com.unanamorphic.app.export
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -135,46 +136,25 @@ object VideoExporter {
             muxer!!.start()
             muxerStarted = true
 
-            // Global rebase: earliest sample across tracks becomes t=0
-            // (preserves relative A/V offset).
-            var globalFirstPts = Long.MAX_VALUE
-            for (i in trackFormats.indices) {
-                if (trackIndex[i] < 0) continue
-                extractor.selectTrack(i)
-                val pts = extractor.sampleTime
-                if (pts >= 0 && pts < globalFirstPts) globalFirstPts = pts
-            }
-            if (globalFirstPts == Long.MAX_VALUE) globalFirstPts = 0L
+            // Standard remux pattern: select every copyable track once; the
+            // extractor then always presents the earliest pending sample and
+            // getSampleTrackIndex() identifies its track. Correct interleave,
+            // and global t=0 falls out of the first sample automatically.
+            val copyable = trackFormats.indices.filter { trackIndex[it] >= 0 }
+            copyable.forEach { extractor.selectTrack(it) }
+            var globalFirstPts = extractor.sampleTime
+            if (globalFirstPts < 0) globalFirstPts = 0L
 
             val buffer = ByteBuffer.allocate(maxInputSize.coerceIn(1024 * 1024, 8 * 1024 * 1024))
-            val done = BooleanArray(trackFormats.size)
             var writtenSamples = 0L
+            var lastPts = globalFirstPts
 
             while (true) {
                 if (isCancelled()) throw ExportCancelled()
-                // Pick the track with the smallest pending timestamp.
-                var bestTrack = -1
-                var bestPts = Long.MAX_VALUE
-                for (i in trackFormats.indices) {
-                    if (trackIndex[i] < 0 || done[i]) continue
-                    extractor.selectTrack(i)
-                    val pts = extractor.sampleTime
-                    if (pts < 0) {
-                        done[i] = true
-                        continue
-                    }
-                    if (pts < bestPts) {
-                        bestPts = pts
-                        bestTrack = i
-                    }
-                }
-                if (bestTrack < 0) break
-                extractor.selectTrack(bestTrack)
+                val srcTrack = extractor.sampleTrackIndex
+                if (srcTrack < 0) break
                 val size = extractor.readSampleData(buffer, 0)
-                if (size < 0) {
-                    done[bestTrack] = true
-                    continue
-                }
+                if (size < 0) break
                 val pts = extractor.sampleTime
                 val outPts = max(0L, pts - globalFirstPts)
                 val sampleInfo = MediaCodec.BufferInfo().apply {
@@ -184,12 +164,12 @@ object VideoExporter {
                     this.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
                         MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 }
-                muxer!!.writeSampleData(trackIndex[bestTrack], buffer, sampleInfo)
-                buffer.clear()
+                muxer!!.writeSampleData(trackIndex[srcTrack], buffer, sampleInfo)
                 extractor.advance()
                 writtenSamples++
+                lastPts = pts
                 if (writtenSamples % 200L == 0L && info.durationMs > 0) {
-                    onProgress(((bestPts - globalFirstPts) / 1000f / info.durationMs)
+                    onProgress(((lastPts - globalFirstPts) / 1000f / info.durationMs)
                         .coerceIn(0f, 1f) * 0.99f)
                 }
             }
@@ -239,56 +219,151 @@ object VideoExporter {
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
-        val mimeCandidates = if (codecPref == CodecPreference.HEVC) {
+        val displayW = info.displayWidth.coerceAtLeast(16)
+        val displayH = info.displayHeight.coerceAtLeast(16)
+        val fps = info.frameRate.takeIf { it > 0f } ?: 30f
+        val maxDim = if (codecPref == CodecPreference.HEVC) 7680 else 4096
+        val (wantW, wantH) = NativeBridge.computeOutputSize(
+            displayW, displayH, params, maxDim, maxDim
+        )
+        val pixelRatio = (wantW.toDouble() * wantH) /
+            (displayW.toDouble() * displayH).coerceAtLeast(1.0)
+        val scaled = NativeBridge.scaledBitrate(info.bitRateBps, pixelRatio, quality.factor)
+        val floor = (wantW.toDouble() * wantH * fps * quality.bitsPerPixelFloor).toLong()
+        val wantBitrate = max(scaled, floor).coerceIn(512_000L, 120_000_000L)
+
+        // Real device encoders reject arbitrary sizes (2554×1080 etc.) and
+        // oversized bitrates. Query actual VideoCapabilities and adapt so the
+        // encoder `configure` SUCCEEDS on the user's hardware instead of
+        // failing both codecs — previously the #1 cause of export failures.
+        val mimeOrder = if (codecPref == CodecPreference.HEVC) {
             listOf(MIME_HEVC, MIME_AVC)
         } else {
             listOf(MIME_AVC, MIME_HEVC)
         }
-        var lastError: Throwable? = null
-        for (mime in mimeCandidates) {
-            try {
-                return exportRenderedWithCodec(
-                    input, info, params, quality, mime, isCancelled, onProgress
-                )
-            } catch (c: ExportCancelled) {
-                throw c
-            } catch (t: Throwable) {
-                Log.w(TAG, "Rendered export with $mime failed, trying next", t)
-                lastError = t
-            }
+        val candidates = mimeOrder.mapNotNull { mime ->
+            pickEncoder(wantW, wantH, fps, wantBitrate, mime)
         }
-        return VideoExportResult(
-            false, null, 0, 0, "", "Rendered", 0, false,
-            "Rendered export failed on this device/codec: " +
-                "${lastError?.message ?: "unknown error"}. " +
-                "Try H.264, a shorter clip, or the Bypass preset."
-        )
+        if (candidates.isEmpty()) {
+            return VideoExportResult(
+                false, null, 0, 0, "", "Rendered", 0, false,
+                "No hardware H.264/HEVC encoder was found on this device."
+            )
+        }
+        // Prefer an encoder that takes the full requested raster; otherwise
+        // the largest supported one (user's codec order wins ties).
+        val pick = candidates.firstOrNull { !it.scaled } ?: candidates.first()
+        return try {
+            exportRenderedWithEncoder(input, info, params, quality, pick, isCancelled, onProgress)
+        } catch (c: ExportCancelled) {
+            throw c
+        } catch (t: Throwable) {
+            Log.e(TAG, "Rendered export failed", t)
+            VideoExportResult(
+                false, null, 0, 0, "", "Rendered", 0, false,
+                "Rendered export failed: ${t.message ?: t.javaClass.simpleName}. " +
+                    "Try the other codec, Lossless copy, or a shorter clip."
+            )
+        }
     }
 
-    private fun exportRenderedWithCodec(
+    // ---- Encoder capability resolution --------------------------------------
+
+    private class EncoderPick(
+        val codecName: String,
+        val mime: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Long,
+        val scaled: Boolean,
+        val requestedW: Int,
+        val requestedH: Int
+    )
+
+    private fun evenDown(v: Int): Int = if (v % 2 == 0) v else v - 1
+
+    /** Finds a device encoder that can actually encode (w,h,fps,bitrate). */
+    private fun pickEncoder(
+        desiredW: Int, desiredH: Int, desiredFps: Float, desiredBitrate: Long,
+        mime: String
+    ): EncoderPick? {
+        val mcl = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        var best: EncoderPick? = null
+        for (ci in mcl.codecInfos) {
+            val pick = runCatching {
+                if (!ci.isEncoder) return@runCatching null
+                if (!ci.supportedTypes.any { it.equals(mime, ignoreCase = true) }) {
+                    return@runCatching null
+                }
+                val caps = ci.getCapabilitiesForType(mime)
+                val vc = caps.videoCapabilities ?: return@runCatching null
+                val encCaps = caps.encoderCapabilities
+                val bitrate = if (encCaps != null) {
+                    val range = encCaps.bitrateRange
+                    desiredBitrate.coerceIn(range.lower, range.upper)
+                } else desiredBitrate
+                val fps = desiredFps.roundToInt().coerceIn(1, 120)
+                // Shrink (aspect-preserving, even) until the encoder agrees.
+                val scales = floatArrayOf(
+                    1f, 0.95f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f, 0.6f, 0.5f, 0.4f, 0.25f
+                )
+                val fpsOptions = intArrayOf(fps, 30, 24)
+                var chosen: IntArray? = null
+                var chosenFps = fps
+                outer@ for (fpsOpt in fpsOptions) {
+                    for (sc in scales) {
+                        val w = evenDown((desiredW * sc).roundToInt()).coerceAtLeast(16)
+                        val h = evenDown((desiredH * sc).roundToInt()).coerceAtLeast(16)
+                        if (vc.areSizeAndRateSupported(w, h, fpsOpt.toFloat())) {
+                            chosen = intArrayOf(w, h)
+                            chosenFps = fpsOpt
+                            break@outer
+                        }
+                    }
+                }
+                val size = chosen ?: return@runCatching null
+                EncoderPick(
+                    ci.name, mime, size[0], size[1], chosenFps, bitrate,
+                    scaled = size[0] != desiredW || size[1] != desiredH,
+                    requestedW = desiredW, requestedH = desiredH
+                )
+            }.getOrNull()
+            if (pick != null) {
+                val better = when (val cur = best) {
+                    null -> true
+                    else -> (cur.scaled && !pick.scaled) ||
+                        (cur.scaled == pick.scaled &&
+                            pick.width.toLong() * pick.height >
+                            cur.width.toLong() * cur.height)
+                }
+                if (better) best = pick
+            }
+        }
+        return best
+    }
+
+    private fun exportRenderedWithEncoder(
         input: File,
         info: MediaProbeInfo,
         params: LensParams,
         quality: ExportQuality,
-        encoderMime: String,
+        pick: EncoderPick,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
         val rotation = info.rotation
         val displayW = info.displayWidth.coerceAtLeast(16)
         val displayH = info.displayHeight.coerceAtLeast(16)
-        val fps = info.frameRate.takeIf { it > 0 } ?: 30f
-
-        val maxDim = if (encoderMime == MIME_AVC) 4096 else 7680
-        val (outW, outH) = NativeBridge.computeOutputSize(
-            displayW, displayH, params, maxDim, maxDim
-        )
-
-        val pixelRatio = (outW.toDouble() * outH) /
-            (displayW.toDouble() * displayH).coerceAtLeast(1.0)
-        val scaled = NativeBridge.scaledBitrate(info.bitRateBps, pixelRatio, quality.factor)
-        val floor = (outW.toDouble() * outH * fps * quality.bitsPerPixelFloor).toLong()
-        val outBitrate = max(scaled, floor).coerceIn(512_000L, 120_000_000L)
+        val encoderMime = pick.mime
+        val fps = pick.fps.toFloat()
+        val outW = pick.width
+        val outH = pick.height
+        val outBitrate = pick.bitrate
+        val sizeNote = if (pick.scaled) {
+            " Device encoder limit applied: ${outW}×${outH}" +
+                " (requested ${pick.requestedW}×${pick.requestedH})."
+        } else ""
 
         val temp = File(input.parentFile, "render_${System.nanoTime()}.mp4")
 
@@ -340,7 +415,7 @@ object VideoExporter {
                 )
             }
         }
-        val encoder = MediaCodec.createEncoderByType(encoderMime)
+        val encoder = MediaCodec.createByCodecName(pick.codecName)
         encoder.configure(encoderFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
 
         // ---- Audio transcode pair (AAC) -----------------------------------
@@ -511,6 +586,7 @@ object VideoExporter {
             val audDecInfo = MediaCodec.BufferInfo()
             val audEncInfo = MediaCodec.BufferInfo()
             var pcmPending: ByteBuffer? = null
+            val audioCopyBuf = ByteBuffer.allocate(1024 * 1024)
 
             fun relVideoPts(ptsUs: Long): Long {
                 if (firstVideoPtsUs < 0) firstVideoPtsUs = ptsUs
@@ -593,7 +669,8 @@ object VideoExporter {
                     muxerStarted && !audioInputDone
                 ) {
                     val aInfo = MediaCodec.BufferInfo()
-                    val buf = ByteBuffer.allocate(256 * 1024)
+                    val buf = audioCopyBuf
+                    buf.clear()
                     val size = audioExtractor.readSampleData(buf, 0)
                     if (size < 0) {
                         audioInputDone = true
@@ -795,9 +872,9 @@ object VideoExporter {
                 bitrateBps = outBitrate,
                 audioIncluded = audioIncluded && !audioFailed,
                 message = if (audioMode != AudioMode.NONE && audioFailed) {
-                    "Exported video successfully; audio could not be kept on this device."
+                    "Exported video successfully; audio could not be kept on this device.$sizeNote"
                 } else {
-                    "Rendered at ${outW}×${outH}."
+                    "Rendered at ${outW}×${outH}.$sizeNote"
                 }
             )
         } catch (c: ExportCancelled) {

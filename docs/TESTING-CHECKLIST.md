@@ -10,6 +10,10 @@ file type (screen recording helps!). — CI শুধু বিল্ড ও ম
 - [ ] APK installs (allow "install unknown apps" if prompted), icon looks right
 - [ ] App opens without crash; empty state shows Import / Test chart
 - [ ] Buttons/pills spring-pop when pressed; tab switches slide panels in
+- [ ] **Status chip** at the top of the player should read like
+      `full shader · N frames · ready` — if it says `FALLBACK shader` or
+      `shader UNAVAILABLE`, the GPU rejected the lens shader (effects limited)
+      — report it via Share diagnostics
 - [ ] **If it ever crashes:** reopen the app → **Lens tab → Share diagnostics**
       → send that text. It contains the exact crash stack trace — that is how
       the fix gets made (the app now records crashes instead of dying silently).

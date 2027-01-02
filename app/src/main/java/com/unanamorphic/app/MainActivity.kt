@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.Typeface
 import android.media.ExifInterface
 import android.media.MediaCodecList
 import android.net.Uri
@@ -85,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekTransport: SeekBar
     private lateinit var timeLabel: TextView
     private lateinit var mediaInfoLabel: TextView
+    private lateinit var statusChip: TextView
     private lateinit var presetNameLabel: TextView
     private lateinit var guidesBtn: TextView
 
@@ -102,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private val targetChips = HashMap<String, TextView>()
     private var squeezeChips = HashMap<TextView, Float>()
     private var guidesOn = true
+    private var lastExportError: String? = null
     private var heightSpring: SpringValue? = null
     private var playStyledPlaying: Boolean? = null
     private var scrubbing = false
@@ -127,6 +130,10 @@ class MainActivity : AppCompatActivity() {
     private val transportTicker = object : Runnable {
         override fun run() {
             updateTransport()
+            if (::statusChip.isInitialized) {
+                preview?.refreshStatus()
+                statusChip.text = preview?.statusText ?: "engine unavailable"
+            }
             if (!isFinishing && !isDestroyed) mainHandler.postDelayed(this, 250L)
         }
     }
@@ -186,7 +193,12 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         savePrefs()
-        preview?.pause()
+        preview?.onActivityPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        preview?.onActivityResume()
     }
 
     override fun onDestroy() {
@@ -319,6 +331,27 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        // Live engine status (GL shader mode, frames, player state, errors) —
+        // makes pipeline problems visible instead of "mysteriously black".
+        statusChip = TextView(this).apply {
+            textSize = 9.5f
+            setTextColor(0xFF9FB6D0.toInt())
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            background = Ui.glassBg(0xD20B0D14.toInt(), UiColors.stroke, 10f, this@MainActivity)
+            setPadding(
+                Ui.dp(this@MainActivity, 10f), Ui.dp(this@MainActivity, 3f),
+                Ui.dp(this@MainActivity, 10f), Ui.dp(this@MainActivity, 3f)
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = Ui.dp(this@MainActivity, 8f) }
+        }
+        playerBox.addView(statusChip)
         root.addView(playerBox)
 
         playerBox.viewTreeObserver.addOnGlobalLayoutListener {
@@ -923,6 +956,7 @@ class MainActivity : AppCompatActivity() {
             Ui.dp(this, 130f), Ui.dp(this, 320f)
         )
         val lp = playerBox.layoutParams
+        if (abs(lp.height - target) <= 1) return  // settled — no layout churn
         if (lp.height <= 0) {
             lp.height = target
             playerBox.layoutParams = lp
@@ -930,9 +964,12 @@ class MainActivity : AppCompatActivity() {
         }
         // Critically-damped layout spring: buttery height morphs, no overshoot.
         val spring = heightSpring ?: SpringValue(lp.height.toFloat()) { v ->
+            val newH = v.toInt().coerceAtLeast(1)
             val p = playerBox.layoutParams
-            p.height = v.toInt().coerceAtLeast(1)
-            playerBox.layoutParams = p
+            if (p.height != newH) {  // only touch layout when it actually changes
+                p.height = newH
+                playerBox.layoutParams = p
+            }
         }.also { heightSpring = it }
         spring.animateTo(target.toFloat(), response = 0.45f, damping = 0.88f)
     }
@@ -1019,6 +1056,7 @@ class MainActivity : AppCompatActivity() {
                     current = CurrentMedia.Video(file, info)
                     onMediaLoaded(info)
                     preview?.loadVideo(file, info.rotation, info.displayWidth, info.displayHeight)
+                    toast("Video loaded — playing")
                 }
             } catch (t: Throwable) {
                 mainHandler.post {
@@ -1044,6 +1082,7 @@ class MainActivity : AppCompatActivity() {
                     current = CurrentMedia.Image(file, info)
                     onMediaLoaded(info)
                     preview?.loadImage(bmp)
+                    toast("Photo loaded")
                 }
             } catch (t: Throwable) {
                 mainHandler.post {
@@ -1493,6 +1532,8 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (t: Throwable) {
                 android.util.Log.e("Export", "failed", t)
+                lastExportError = (t.message ?: t.javaClass.simpleName)
+                    .take(300) + " · " + t.javaClass.simpleName
                 mainHandler.post {
                     dialog.dismiss()
                     showMessageDialog(
@@ -1588,11 +1629,14 @@ class MainActivity : AppCompatActivity() {
         val (dw, dh) = currentDisplayDims()
         val text = buildString {
             append("Unanamorphic diagnostics\n")
-            append("Version: 1.1.0\n")
+            append("Version: 1.2.0\n")
             append("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android API ${android.os.Build.VERSION.SDK_INT}\n")
+            append("GPU renderer: ${preview?.glRenderer ?: "n/a"}\n")
+            append("Render engine: ${preview?.statusText ?: "n/a"}\n")
             append("Native C++ core: available=${NativeBridge.isAvailable} (${NativeBridge.version()})\n")
             append("Loaded media: $current · display ${dw}x$dh\n")
             append("Lens: squeeze=${params.squeeze} mode=${params.squeezeMode} target=${params.targetAspect}\n")
+            append("Last export error: ${lastExportError ?: "none"}\n")
             if (crash.isNullOrBlank()) {
                 append("\nNo crash has been recorded on this device.\n")
             } else {

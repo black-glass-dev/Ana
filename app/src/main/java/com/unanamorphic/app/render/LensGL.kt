@@ -35,6 +35,11 @@ class LensGL {
     var available: Boolean = false
         private set
 
+    /** "full" | "fallback" | "disabled" — surfaced in the on-screen status. */
+    @Volatile
+    var modeName: String = "uninitialized"
+        private set
+
     private val quadPositions: FloatBuffer = quad(
         floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     )
@@ -59,6 +64,7 @@ class LensGL {
             progOes = Program(compileProgram(Shaders.fragmentOes), true)
             prog2d = Program(compileProgram(Shaders.fragment2d), false)
             available = true
+            modeName = "full shader"
             Log.i(TAG, "LensGL ready (OES=${progOes!!.handle}, 2D=${prog2d!!.handle})")
         } catch (t: Throwable) {
             Log.e(TAG, "Full lens shader failed, trying fallback passthrough", t)
@@ -70,10 +76,12 @@ class LensGL {
                 progOes = Program(compileProgram(Shaders.fragmentFallbackOes), true)
                 prog2d = Program(compileProgram(Shaders.fragmentFallback2d), false)
                 available = true
+                modeName = "FALLBACK shader"
                 Log.w(TAG, "LensGL FALLBACK passthrough active (effects degraded)")
             } catch (t2: Throwable) {
                 Log.e(TAG, "Fallback shader also failed; rendering disabled", t2)
                 available = false
+                modeName = "shader UNAVAILABLE"
             }
         }
     }

@@ -60,7 +60,7 @@ Clean commercial. See `model/Presets.kt` — data‑driven, editable in‑app.
 ```
 Import (SAF picker, byte‑copy to app cache — original untouched)
    │
-   ├─ Preview player ── MediaPlayer ──▶ SurfaceTexture ──▶ OpenGL ES shader ──▶ screen
+   ├─ Preview player ── Media3 ExoPlayer ──▶ SurfaceTexture ──▶ OpenGL ES shader ──▶ screen
    │                    (video)         (shared LensGL program: de‑squeeze,
    │                                     mumps, bokeh sim, streak flares,
    │                                     halation, CA, vignette, grain…)

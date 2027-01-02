@@ -27,6 +27,15 @@ class SpringValue(
     private var velocity: Float = 0f
     private var target: Float = initial
     private var running = false
+    private var lastEmitted = initial
+
+    /** Only notifies when the value actually changed (prevents layout loops). */
+    private fun emit(v: Float) {
+        if (v != lastEmitted) {
+            lastEmitted = v
+            onUpdate(v)
+        }
+    }
 
     var responseSec: Float = 0.4f
     var dampingRatio: Float = 0.7f
@@ -54,11 +63,11 @@ class SpringValue(
                 value += velocity * h
                 remaining -= h
             }
-            onUpdate(value)
+            emit(value)
             if (abs(value - target) < 0.0006f && abs(velocity) < 0.006f) {
                 value = target
                 velocity = 0f
-                onUpdate(value)
+                emit(value)
                 running = false
                 lastNs = 0L
                 return
@@ -71,17 +80,23 @@ class SpringValue(
         target = newTarget
         responseSec = response.coerceAtLeast(0.05f)
         dampingRatio = damping.coerceIn(0.05f, 2f)
-        if (!running) {
-            running = true
-            Choreographer.getInstance().postFrameCallback(callback)
+        if (running) return
+        // Already there: don't start a new animation cycle (a spring bound to
+        // layout parameters would otherwise re-layout every frame forever).
+        if (abs(value - target) < 0.0006f) {
+            value = target
+            emit(value)
+            return
         }
+        running = true
+        Choreographer.getInstance().postFrameCallback(callback)
     }
 
     fun snapTo(v: Float) {
         target = v
         value = v
         velocity = 0f
-        onUpdate(v)
+        emit(v)
     }
 
     fun cancel() {
