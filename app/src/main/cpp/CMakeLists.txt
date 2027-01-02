@@ -6,7 +6,9 @@ file(GLOB_RECURSE LIBRAW_SOURCES CONFIGURE_DEPENDS libraw/src/*.cpp)
 add_library(libraw_static STATIC ${LIBRAW_SOURCES})
 target_include_directories(libraw_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libraw)
 target_compile_definitions(libraw_static PRIVATE LIBRAW_LIBRARY_BUILD)
-target_compile_options(libraw_static PRIVATE -O2 -fno-math-errno)
+# The app module builds with -fno-exceptions/-fno-rtti; LibRaw requires
+# exceptions, so re-enable them for this target only.
+target_compile_options(libraw_static PRIVATE -O2 -fno-math-errno -fexceptions -frtti)
 target_compile_features(libraw_static PUBLIC cxx_std_17)
 
 # Platform-independent C++17 core (also compiled & tested on the host in CI).
