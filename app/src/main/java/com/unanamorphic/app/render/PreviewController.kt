@@ -214,11 +214,9 @@ class PreviewController(
     }
 
     fun releasePlayer() {
-        runCatching {
-            val p = exoPlayer ?: return
-            surfaceTexture?.let { st -> runCatching { p.clearVideoSurfaceTexture(st) } }
-            p.release()
-        }
+        // Player.release() unbinds its video surface internally; clearing the
+        // SurfaceTexture binding beforehand is unnecessary here.
+        runCatching { exoPlayer?.release() }
         exoPlayer = null
     }
 

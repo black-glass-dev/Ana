@@ -300,7 +300,7 @@ object VideoExporter {
                 val vc = caps.videoCapabilities ?: return@runCatching null
                 val encCaps = caps.encoderCapabilities
                 val bitrate = if (encCaps != null) {
-                    val range = encCaps.bitrateRange
+                    val range = encCaps.getBitrateRange()
                     desiredBitrate.coerceIn(range.lower, range.upper)
                 } else desiredBitrate
                 val fps = desiredFps.roundToInt().coerceIn(1, 120)
@@ -315,7 +315,7 @@ object VideoExporter {
                     for (sc in scales) {
                         val w = evenDown((desiredW * sc).roundToInt()).coerceAtLeast(16)
                         val h = evenDown((desiredH * sc).roundToInt()).coerceAtLeast(16)
-                        if (vc.areSizeAndRateSupported(w, h, fpsOpt.toFloat())) {
+                        if (vc.areSizeAndRateSupported(w, h, fpsOpt.toDouble())) {
                             chosen = intArrayOf(w, h)
                             chosenFps = fpsOpt
                             break@outer
