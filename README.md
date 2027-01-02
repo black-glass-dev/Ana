@@ -92,6 +92,23 @@ docs/                      Research, plan, architecture, QA, Play Store guide
 
 ## Status
 
+v1.6: the field-report round. The "milky veil" was FOUND and it was never the
+tone curve — the Guides view's 90% safe-area rect was painted with a
+FILL-style brush (33% white over 90% of the preview); it is an outline now.
+Crop is now a true photo-editor workflow: while adjusting you see the FULL
+frame with the box overlay, on Done the preview refits to the cropped region
+pixel-exactly (portrait crops included — the player aspect clamp went from
+1.1–2.9 to 0.55–3.2). RAW: LibRaw (vendored) decodes camera RAW for real —
+16-bit, camera WB, AHD demosaic, metadata flip honoured — and a new STUDIO
+export path processes everything in 32-bit float and writes TRUE 16-bit PNG.
+Film grain was rebuilt (researched model: two smooth octaves clumped at
+source-pixel scale, Gaussian amplitude, midtone-weighted, frame-animated for
+video, static plate for photos — no more square blocks). New: Flip H/V
+(including EXIF mirror orientations 2/4/5/7, which were ignored before),
+pinch-zoom viewfinder with pan + double-tap reset, max-quality preview
+decodes (4096px), 2-scale chroma denoise, and a highlight soft-clip knee
+that kills additive blowout blotches.
+
 v1.5: the stretch is gone — the default squeeze is now 1.00× so imported
 media keeps its ORIGINAL aspect (the squeeze slider/chips remain for genuine
 anamorphic simulation), and interactive CROP takes over reframing: crop

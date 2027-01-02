@@ -11,6 +11,8 @@ import android.media.MediaCodecList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -118,6 +120,14 @@ class MainActivity : AppCompatActivity() {
     private val cropRect = floatArrayOf(0f, 0f, 1f, 1f)
     private lateinit var cropOverlay: CropOverlayView
     private lateinit var cropToggleBtn: TextView
+    private var flipH = false
+    private var flipV = false
+    private var zoomF = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private lateinit var touchView: android.view.View
+    private var flipHBtn: TextView? = null
+    private var flipVBtn: TextView? = null
     private var heightSpring: SpringValue? = null
     private var playStyledPlaying: Boolean? = null
     private var scrubbing = false
@@ -129,7 +139,11 @@ class MainActivity : AppCompatActivity() {
         data class Image(
             val file: File?,
             val info: MediaProbeInfo,
-            val pattern: Bitmap? = null
+            val pattern: Bitmap? = null,
+            /** PC-grade 16-bit RGB from LibRaw (RAW sources only). */
+            val raw16: ByteArray? = null,
+            val rawW: Int = 0,
+            val rawH: Int = 0
         ) : CurrentMedia()
     }
 
@@ -376,24 +390,98 @@ class MainActivity : AppCompatActivity() {
             )
         )
         guidesView = GuidesView(this)
-        // Hold anywhere on the picture → see the ORIGINAL (Before);
-        // release → back to the lens look (After).
-        guidesView.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    compareHeld = true
-                    preview?.setBypass(true)
-                }
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> {
-                    compareHeld = false
-                    preview?.setBypass(false)
-                }
-            }
-            true
-        }
         playerBox.addView(
             guidesView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        // Transparent gesture layer (topmost inside the player): hold = Before
+        // compare, pinch = zoom, drag (zoomed) = pan, double-tap = reset zoom.
+        touchView = View(this)
+        var gestureLastX = 0f
+        var gestureLastY = 0f
+        var gestureUpTime = 0L
+        var gestureUpX = 0f
+        var gestureUpY = 0f
+        val scaleDetector = ScaleGestureDetector(this, object :
+            ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean = true
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val z0 = zoomF
+                val z1 = (z0 * d.scaleFactor).coerceIn(1f, 8f)
+                // Keep the content under the pinch focus stationary.
+                val fx = d.focusX / touchView.width.coerceAtLeast(1)
+                panX += (fx - 0.5f) * (1f / z0 - 1f / z1)
+                val fy = d.focusY / touchView.height.coerceAtLeast(1)
+                panY += (fy - 0.5f) * (1f / z0 - 1f / z1)
+                zoomF = z1
+                clampPan()
+                preview?.setZoom(zoomF, panX, panY)
+                return true
+            }
+        })
+        touchView.setOnTouchListener { _, event ->
+            if (cropMode) return@setOnTouchListener false
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    gestureLastX = event.x
+                    gestureLastY = event.y
+                    if (zoomF <= 1.01f && event.pointerCount == 1) {
+                        compareHeld = true
+                        preview?.setBypass(true)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // Second finger = pinch: release the Before-compare hold.
+                    if (compareHeld) {
+                        compareHeld = false
+                        preview?.setBypass(false)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount == 1 && zoomF > 1.01f) {
+                        val dx = (event.x - gestureLastX) / touchView.width.coerceAtLeast(1)
+                        val dy = (event.y - gestureLastY) / touchView.height.coerceAtLeast(1)
+                        panX += dx / zoomF
+                        panY += dy / zoomF
+                        clampPan()
+                        preview?.setZoom(zoomF, panX, panY)
+                    }
+                    gestureLastX = event.x
+                    gestureLastY = event.y
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (compareHeld) {
+                        compareHeld = false
+                        preview?.setBypass(false)
+                    }
+                    // Double-tap resets the viewfinder zoom.
+                    val quick = event.eventTime - gestureUpTime < 320
+                    val near = (Math.abs(event.x - gestureUpX) < 60 &&
+                        Math.abs(event.y - gestureUpY) < 60)
+                    if (quick && near) {
+                        zoomF = 1f
+                        panX = 0f
+                        panY = 0f
+                        preview?.resetZoom()
+                    }
+                    gestureUpTime = event.eventTime
+                    gestureUpX = event.x
+                    gestureUpY = event.y
+                    true
+                }
+                else -> true
+            }
+        }
+        touchView.visibility = View.GONE
+        playerBox.addView(
+            touchView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -821,11 +909,12 @@ class MainActivity : AppCompatActivity() {
 
         // Media rotation card
         val mediaCard = card(panel)
-        mediaCard.addView(Ui.sectionTitle(this, "Media rotation"))
+        mediaCard.addView(Ui.sectionTitle(this, "Media rotation & flip"))
         mediaCard.addView(Ui.hintText(
             this,
-            "Rotate the source media 90° at a time. Preview, guides and the " +
-                "exported file all follow the rotation."
+            "Rotate the source media 90° at a time or mirror it. Preview, " +
+                "guides and the exported file all follow (flip needs the " +
+                "Rendered export — the lossless copy is a pixel clone)."
         ))
         val rotRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         rotRow.addView(Ui.pill(this, "↺ 90° left") { rotateMedia(-90) })
@@ -834,6 +923,18 @@ class MainActivity : AppCompatActivity() {
         })
         rotRow.addView(Ui.pill(this, "↻ 90° right") { rotateMedia(90) })
         mediaCard.addView(rotRow)
+        val flipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(this@MainActivity, 6f), 0, 0)
+        }
+        flipHBtn = Ui.pill(this, "Flip H") { toggleFlip(true) }
+        flipRow.addView(flipHBtn)
+        flipRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        })
+        flipVBtn = Ui.pill(this, "Flip V") { toggleFlip(false) }
+        flipRow.addView(flipVBtn)
+        mediaCard.addView(flipRow)
 
         // Actions
         val actions = LinearLayout(this).apply {
@@ -1106,8 +1207,8 @@ class MainActivity : AppCompatActivity() {
     private fun currentDisplayDims(): Pair<Int, Int> {
         val user = preview?.userRotationDeg() ?: 0
         val swapped = user == 90 || user == 270
-        val cw = cropRect[2].coerceIn(0.05f, 1f)
-        val ch = cropRect[3].coerceIn(0.05f, 1f)
+        val cw = if (cropMode) 1f else cropRect[2].coerceIn(0.05f, 1f)
+        val ch = if (cropMode) 1f else cropRect[3].coerceIn(0.05f, 1f)
         return when (val c = current) {
             is CurrentMedia.Video -> {
                 val base = Pair(
@@ -1130,10 +1231,18 @@ class MainActivity : AppCompatActivity() {
     private fun toggleCropMode() {
         cropMode = !cropMode
         cropOverlay.visibility = if (cropMode) View.VISIBLE else View.GONE
+        touchView.visibility = if (cropMode) View.GONE else View.VISIBLE
         guidesView.visibility = if (guidesOn && !cropMode) View.VISIBLE else View.GONE
         cropToggleBtn.text = if (cropMode) "✓ Done" else "✂ Crop"
         cropOverlay.sourceWidth = currentDisplayDims().first
         cropOverlay.sourceHeight = currentDisplayDims().second
+        // While EDITING: render the full frame (identity crop) and keep the
+        // player at the full aspect — the box sits on an undistorted image,
+        // exactly like mainstream photo editors. On Done the preview refits
+        // to the cropped region — pixel-exact WYSIWYG, never stretched.
+        preview?.setCropEditing(cropMode)
+        updateGuides()
+        adjustPlayerHeight()
         glView.requestRender()
     }
 
@@ -1152,9 +1261,7 @@ class MainActivity : AppCompatActivity() {
         cropRect[1] = r.top.coerceIn(0f, 1f)
         cropRect[2] = r.width().coerceIn(0.05f, 1f)
         cropRect[3] = r.height().coerceIn(0.05f, 1f)
-        preview?.setCrop(cropRect)
-        updateGuides()
-        adjustPlayerHeight()
+        if (!cropMode) preview?.setCrop(cropRect)  // committed live after Done
     }
 
     private fun rotateMedia(deg: Int) {
@@ -1168,6 +1275,22 @@ class MainActivity : AppCompatActivity() {
         toast("Rotated — total ${total}°")
     }
 
+    private fun clampPan() {
+        val limitX = 0.5f * (1f - 1f / zoomF)
+        val limitY = 0.5f * (1f - 1f / zoomF)
+        panX = panX.coerceIn(-limitX, limitX)
+        panY = panY.coerceIn(-limitY, limitY)
+    }
+
+    private fun toggleFlip(h: Boolean) {
+        if (h) flipH = !flipH else flipV = !flipV
+        preview?.setFlip(flipH, flipV)
+        flipHBtn?.text = if (flipH) "Flip H ✓" else "Flip H"
+        flipVBtn?.text = if (flipV) "Flip V ✓" else "Flip V"
+        val what = if (h) "horizontal" else "vertical"
+        toast("Flipped ${what}" + if (flipH || flipV) " — baked into rendered exports" else "")
+    }
+
     private fun updateGuides() {
         if (!::guidesView.isInitialized) return
         val (w, h) = currentDisplayDims()
@@ -1179,9 +1302,10 @@ class MainActivity : AppCompatActivity() {
         val boxW = playerBox.width
         if (boxW <= 0) return
         val (w, h) = currentDisplayDims()
-        val ar = LensParams.displayAspect(w, h, params).coerceIn(1.1f, 2.9f)
+        // WIDE clamp (0.55–3.2): portrait crops/photos now display unstretched.
+        val ar = LensParams.displayAspect(w, h, params).coerceIn(0.55f, 3.2f)
         val target = (boxW / ar).toInt().coerceIn(
-            Ui.dp(this, 130f), Ui.dp(this, 320f)
+            Ui.dp(this, 130f), Ui.dp(this, 460f)
         )
         val lp = playerBox.layoutParams
         if (abs(lp.height - target) <= 1) return  // settled — no layout churn
@@ -1304,13 +1428,36 @@ class MainActivity : AppCompatActivity() {
                 val ext = extensionOf(info.displayName, "jpg")
                 val file = File(cacheDir, "import_image_${System.currentTimeMillis()}.$ext")
                 FilePublish.copyUriToFile(this, uri, file)
-                val bmp = decodePreviewBitmap(file)
+                val isRaw = isRawFile(file)
+                if (isRaw) {
+                    mainHandler.post {
+                        showLoading("RAW decode · studio quality (LibRaw)…")
+                    }
+                }
+                var raw16: ByteArray? = null
+                var rawW = 0
+                var rawH = 0
+                if (isRaw) {
+                    val decoded = NativeBridge.decodeRaw(file.absolutePath)
+                    if (decoded != null) {
+                        raw16 = decoded.first
+                        rawW = decoded.second
+                        rawH = decoded.third
+                    }
+                }
+                val bmp = decodePreviewBitmap(file, raw16, rawW, rawH)
                 mainHandler.post {
                     hideLoading()
-                    current = CurrentMedia.Image(file, info)
+                    current = CurrentMedia.Image(file, info, raw16 = raw16, rawW = rawW, rawH = rawH)
                     onMediaLoaded(info)
                     preview?.loadImage(bmp)
-                    toast("Photo loaded")
+                    if (raw16 != null) {
+                        toast("RAW decoded at studio quality (16-bit)")
+                    } else if (isRaw) {
+                        toast("RAW fell back to the device decoder")
+                    } else {
+                        toast("Photo loaded")
+                    }
                 }
             } catch (t: Throwable) {
                 mainHandler.post {
@@ -1343,9 +1490,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun onMediaLoaded(info: MediaProbeInfo) {
         emptyOverlay.visibility = View.GONE
+        touchView.visibility = View.VISIBLE
         cropOverlay.reset()
         cropRect[0] = 0f; cropRect[1] = 0f; cropRect[2] = 1f; cropRect[3] = 1f
         preview?.setCrop(cropRect)
+        flipH = false
+        flipV = false
+        flipHBtn?.text = "Flip H"
+        flipVBtn?.text = "Flip V"
+        zoomF = 1f
+        panX = 0f
+        panY = 0f
         val kind = if (info.isVideo) "VIDEO" else "PHOTO"
         mediaInfoLabel.text = buildString {
             append("$kind · ${info.displayName}\n")
@@ -1368,16 +1523,65 @@ class MainActivity : AppCompatActivity() {
         return ext.ifEmpty { fallback }
     }
 
-    private fun decodePreviewBitmap(file: File): Bitmap {
-        val bmp = decodeBitmapWithFallback(file, 1600)
+    private fun isRawFile(file: File): Boolean {
+        return file.extension.lowercase() in
+            setOf("dng", "raw", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf")
+    }
+
+    /**
+     * Preview decode at MAXIMUM quality (full-res texture = sharp pinch-zoom).
+     * RAW sources decoded by LibRaw skip the platform decoder entirely.
+     */
+    private fun decodePreviewBitmap(
+        file: File,
+        raw16: ByteArray? = null,
+        rawW: Int = 0,
+        rawH: Int = 0
+    ): Bitmap {
+        if (raw16 != null && rawW > 0 && rawH > 0) {
+            return bitmapFromRaw16(raw16, rawW, rawH, 4096)
+        }
+        val bmp = decodeBitmapWithFallback(file, 4096)
             ?: throw IllegalStateException(decodeErrorMessage(file))
         return applyExifRotation(bmp, file)
     }
 
     private fun decodeFullBitmap(file: File): Bitmap {
+        val media = current as? CurrentMedia.Image
+        if (media != null && media.raw16 != null && media.rawW > 0 && media.rawH > 0) {
+            return bitmapFromRaw16(media.raw16, media.rawW, media.rawH, 8192)
+        }
         val bmp = decodeBitmapWithFallback(file, 8192)
             ?: throw IllegalStateException(decodeErrorMessage(file))
         return applyExifRotation(bmp, file)
+    }
+
+    /** 16-bit RGB -> 8-bit ARGB Bitmap, downscaled to fit maxEdge. */
+    private fun bitmapFromRaw16(raw16: ByteArray, w: Int, h: Int, maxEdge: Int): Bitmap {
+        var sample = 1
+        while (max(w, h) / sample > maxEdge) sample *= 2
+        val outW = (w + sample - 1) / sample
+        val outH = (h + sample - 1) / sample
+        val pixels = IntArray(outW * outH)
+        for (y in 0 until outH) {
+            for (x in 0 until outW) {
+                val sx = (x * sample).coerceAtMost(w - 1)
+                val sy = (y * sample).coerceAtMost(h - 1)
+                val i = (sy * w + sx) * 6
+                // LibRaw outputs native-endian 16-bit pairs as raw bytes.
+                val r = ((raw16[i].toInt() and 0xFF) or
+                    ((raw16[i + 1].toInt() and 0xFF) shl 8)) shr 8
+                val g = ((raw16[i + 2].toInt() and 0xFF) or
+                    ((raw16[i + 3].toInt() and 0xFF) shl 8)) shr 8
+                val b = ((raw16[i + 4].toInt() and 0xFF) or
+                    ((raw16[i + 5].toInt() and 0xFF) shl 8)) shr 8
+                pixels[y * outW + x] = 0xFF000000.toInt() or
+                    ((r.coerceIn(0, 255)) shl 16) or
+                    ((g.coerceIn(0, 255)) shl 8) or
+                    (b.coerceIn(0, 255))
+            }
+        }
+        return Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
     }
 
     /** BitmapFactory first, then ImageDecoder (API 28+) for exotic formats. */
@@ -1422,22 +1626,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyExifRotation(bmp: Bitmap, file: File): Bitmap {
-        val degrees = try {
+        // FIELD-PROVEN BUG: mirror orientations (2/4/5/7) were ignored, so
+        // mirrored captures stayed mirrored in the app while Gallery showed
+        // them correctly — the reported "photo is flipped" bug.
+        val orientation = try {
             val exif = ExifInterface(FileInputStream(file))
-            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                else -> 0
-            }
+            exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+            )
         } catch (t: Throwable) {
-            0
+            ExifInterface.ORIENTATION_NORMAL
         }
-        if (degrees == 0) return bmp
-        val rotated = Bitmap.createBitmap(
-            bmp, 0, 0, bmp.width, bmp.height,
-            Matrix().apply { postRotate(degrees.toFloat()) }, true
-        )
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.postRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.postRotate(270f); m.postScale(-1f, 1f) }
+            else -> return bmp
+        }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
         if (rotated !== bmp) bmp.recycle()
         return rotated
     }
@@ -1542,14 +1753,16 @@ class MainActivity : AppCompatActivity() {
                         "For the anamorphic look choose \"Rendered\"."
                 }
             } else {
-                val (ow, oh) = NativeBridge.computeOutputSize(
-                    info.displayWidth, info.displayHeight, params
-                )
+                val (dw, dh) = currentDisplayDims()
+                val (ow, oh) = NativeBridge.computeOutputSize(dw, dh, params)
                 outputLabel.text = "→ ${ow}×${oh} · ${imageFormat.label}"
-                noteLabel.text = if (imageFormat == ImageFormat.PNG) {
-                    "PNG stores every pixel losslessly."
-                } else {
-                    "JPEG at quality 100 (visually lossless, much smaller than PNG)."
+                noteLabel.text = when (imageFormat) {
+                    ImageFormat.PNG -> "PNG stores every pixel losslessly (8-bit)."
+                    ImageFormat.PNG16 ->
+                        "STUDIO 16-bit: float processing in the C++ core, TRUE " +
+                        "16-bit PNG. RAW sources stay 16-bit end-to-end; 8-bit " +
+                        "sources are upscaled into the 16-bit container."
+                    else -> "JPEG at quality 100 (visually lossless, much smaller than PNG)."
                 }
             }
         }
@@ -1598,7 +1811,7 @@ class MainActivity : AppCompatActivity() {
             renderedOptions.addView(Ui.sectionTitle(this, "Format"))
             pillRow(
                 formatRow,
-                listOf(ImageFormat.PNG.label, ImageFormat.JPEG.label), 0
+                ImageFormat.values().map { it.label }, 0
             ) { idx ->
                 imageFormat = ImageFormat.values()[idx]
                 refreshOutput()
@@ -1725,6 +1938,8 @@ class MainActivity : AppCompatActivity() {
                             media.file, media.info, snapshot, quality, codec,
                             extraRotation = preview?.userRotationDeg() ?: 0,
                             crop = cropRect.copyOf(),
+                            flipH = flipH,
+                            flipV = flipV,
                             isCancelled = { exportCancelled.get() },
                             onProgress = ::onProgress
                         )
@@ -1777,11 +1992,21 @@ class MainActivity : AppCompatActivity() {
                     val bmp = media.pattern ?: decodeFullBitmap(media.file!!)
                     val name = FilePublish.exportFileName(imageFormat.extension)
                     val temp = File(File(cacheDir, "exports").apply { mkdirs() }, name)
-                    val result = ImageExporter.exportImage(
-                        bmp, snapshot, imageFormat, temp, ::onProgress,
-                        extraRotation = preview?.userRotationDeg() ?: 0,
-                        crop = cropRect.copyOf()
-                    )
+                    val result = if (imageFormat == ImageFormat.PNG16) {
+                        ImageExporter.exportStudio16(
+                            media.raw16, media.rawW, media.rawH, bmp, snapshot,
+                            cropRect.copyOf(), preview?.userRotationDeg() ?: 0,
+                            flipH, flipV, temp, ::onProgress
+                        )
+                    } else {
+                        ImageExporter.exportImage(
+                            bmp, snapshot, imageFormat, temp, ::onProgress,
+                            extraRotation = preview?.userRotationDeg() ?: 0,
+                            crop = cropRect.copyOf(),
+                            flipH = flipH,
+                            flipV = flipV
+                        )
+                    }
                     check(result.success && result.outputFile != null) { result.message }
                     val uri = FilePublish.publish(this, temp, name, false)
                     temp.delete()
@@ -1797,7 +2022,7 @@ class MainActivity : AppCompatActivity() {
                                 "Saved to Pictures/Unanamorphic · original untouched"
                             ),
                             shareUri = uri,
-                            mime = if (imageFormat == ImageFormat.PNG) "image/png" else "image/jpeg"
+                            mime = if (imageFormat == ImageFormat.JPEG) "image/jpeg" else "image/png"
                         )
                     }
                 }

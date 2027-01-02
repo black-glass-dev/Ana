@@ -93,6 +93,38 @@ file type (screen recording helps!). — CI শুধু বিল্ড ও ম
       reaches 1.0 if you want the faded-film look on purpose
 - [ ] Flare/halation/bokeh defaults feel softer; sliders still span 0–1
 
+## 11. Crop WYSIWYG (v1.6)
+- [ ] ✂ Crop → the FULL frame is visible with the dimmed-out box (editor style)
+- [ ] Inside the box: image is NOT stretched and NOT white-washed anymore
+- [ ] Drag the box → it moves; pinch gestures do NOT trigger while cropping
+- [ ] ✓ Done → the preview refits to the cropped region, SHARP and unstretched
+- [ ] Portrait crop (taller than wide) → the player box goes portrait properly
+- [ ] Export the crop → matches the preview exactly, correct size, no stretch
+- [ ] Video crop → rendered export follows the same crop
+
+## 12. Flip & orientation (v1.6)
+- [ ] Import the DNG/photo that looked mirrored → preview now matches Gallery
+- [ ] Media rotation & flip card → Flip H / Flip V toggle, preview mirrors live
+- [ ] Rendered export carries the flip; lossless copy does not (expected)
+- [ ] Rotate 90° still works with flip applied
+
+## 13. Viewfinder zoom (v1.6)
+- [ ] Pinch on the picture → zooms in, SHARP (full-resolution texture)
+- [ ] Drag while zoomed → pans; image never smears at the edges
+- [ ] Double-tap → zoom resets to 1×
+- [ ] Zoom is inspection-only: exports are always the full (cropped) frame
+- [ ] Hold-press (Before/After) still works at 1× zoom
+
+## 14. Film grain & noise (v1.6)
+- [ ] Grain slider mid-level → grain looks like fine FILM texture, no squares
+- [ ] Zoom 400% into an exported photo → grain is tiny clumps, NOT boxes
+- [ ] Video preview with grain → grain visibly ANIMATES frame to frame
+- [ ] Photo preview with grain → grain is a STABLE plate (no flicker on edits)
+- [ ] RAW (DNG) import → clean decode, no red/orange blotch cells in the sky
+- [ ] Noise reduction slider → 2-scale smoothing, edges stay crisp
+- [ ] Export sheet (photo) → "PNG · 16-bit · studio float" option exists;
+      exporting it produces a 16-bit PNG that matches the preview
+
 ## Report format
 `Phone model · Android version · file (type/res/duration) · preset+sliders ·
 what happened (screenshot/video)` — one bug per message is fastest.

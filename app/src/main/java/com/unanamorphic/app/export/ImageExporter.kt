@@ -7,6 +7,7 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.util.Log
 import com.unanamorphic.app.model.LensParams
+import com.unanamorphic.app.io.Png16Writer
 import com.unanamorphic.app.native.NativeBridge
 import com.unanamorphic.app.render.LensGL
 import java.io.File
@@ -16,7 +17,8 @@ import java.nio.ByteOrder
 
 enum class ImageFormat(val extension: String, val mime: Bitmap.CompressFormat, val label: String) {
     PNG("png", Bitmap.CompressFormat.PNG, "PNG · lossless"),
-    JPEG("jpg", Bitmap.CompressFormat.JPEG, "JPEG · quality 100")
+    JPEG("jpg", Bitmap.CompressFormat.JPEG, "JPEG · quality 100"),
+    PNG16("png", Bitmap.CompressFormat.PNG, "PNG · 16-bit · studio float")
 }
 
 data class ImageExportResult(
@@ -50,14 +52,82 @@ object ImageExporter {
         outputFile: File,
         onProgress: (Float) -> Unit,
         extraRotation: Int = 0,
-        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
+        flipH: Boolean = false,
+        flipV: Boolean = false
     ): ImageExportResult {
         onProgress(0.15f)
         return try {
-            exportWithGl(source, params, format, outputFile, onProgress, extraRotation, crop)
+            exportWithGl(
+                source, params, format, outputFile, onProgress, extraRotation,
+                crop, flipH, flipV
+            )
         } catch (t: Throwable) {
             Log.w(TAG, "GL image export failed, trying CPU fallback", t)
-            exportWithCpu(source, params, format, outputFile, onProgress, crop)
+            exportWithCpu(
+                source, params, format, outputFile, onProgress, crop, flipH, flipV
+            )
+        }
+    }
+
+    /**
+     * STUDIO 16-bit path: true float processing in the C++ core, TRUE 16-bit
+     * PNG out. Preferred for RAW sources (16-bit end-to-end); for 8-bit
+     * sources the bitmap is upscaled into the 16-bit container (noted in the
+     * dialog, never silent).
+     */
+    fun exportStudio16(
+        rgb16: ByteArray?,
+        rawW: Int,
+        rawH: Int,
+        source8: Bitmap,
+        params: LensParams,
+        crop: FloatArray,
+        extraRotation: Int,
+        flipH: Boolean,
+        flipV: Boolean,
+        outputFile: File,
+        onProgress: (Float) -> Unit
+    ): ImageExportResult {
+        onProgress(0.1f)
+        return try {
+            var w = rawW
+            var h = rawH
+            var bytes16 = rgb16
+            if (bytes16 == null) {
+                // 8-bit source -> 16-bit container (8→16 upscale, lossless).
+                w = source8.width
+                h = source8.height
+                val argb = IntArray(w * h)
+                source8.getPixels(argb, 0, w, 0, 0, w, h)
+                bytes16 = ByteArray(w.toLong() * h * 6)
+                var o = 0
+                for (px in argb) {
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    bytes16[o++] = r.toByte(); bytes16[o++] = r.toByte()
+                    bytes16[o++] = g.toByte(); bytes16[o++] = g.toByte()
+                    bytes16[o++] = b.toByte(); bytes16[o++] = b.toByte()
+                }
+            }
+            val res = NativeBridge.applyStudio(
+                bytes16!!, w, h, params, crop, extraRotation, flipH, flipV
+            ) ?: return ImageExportResult(
+                false, null, 0, 0,
+                "Studio export is unavailable on this device (native core missing)."
+            )
+            onProgress(0.75f)
+            val (out16, ow, oh) = res
+            Png16Writer.write(outputFile, out16, ow, oh)
+            onProgress(1f)
+            ImageExportResult(true, outputFile, ow, oh, "")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Studio 16-bit export failed", t)
+            ImageExportResult(
+                false, null, 0, 0,
+                "Studio export failed: ${t.message ?: t.javaClass.simpleName}"
+            )
         }
     }
 
@@ -68,7 +138,9 @@ object ImageExporter {
         outputFile: File,
         onProgress: (Float) -> Unit,
         extraRotation: Int,
-        crop: FloatArray
+        crop: FloatArray,
+        flipH: Boolean,
+        flipV: Boolean
     ): ImageExportResult {
         val eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
@@ -185,8 +257,10 @@ object ImageExporter {
                     outW = outW,
                     outH = outH,
                     rotation = effRot,
-                    timeSec = 0.5f,
-                    crop = crop
+                    timeSec = 0f,
+                    crop = crop,
+                    flipH = flipH,
+                    flipV = flipV
                 )
             } finally {
                 lens.release()
@@ -252,22 +326,29 @@ object ImageExporter {
         format: ImageFormat,
         outputFile: File,
         onProgress: (Float) -> Unit,
-        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
+        flipH: Boolean = false,
+        flipV: Boolean = false
     ): ImageExportResult {
         try {
             val cw = crop.getOrElse(2) { 1f }.coerceIn(0.05f, 1f)
             val chh = crop.getOrElse(3) { 1f }.coerceIn(0.05f, 1f)
-            val cropped: Bitmap = if (cw < 0.999f || chh < 0.999f) {
-                val cx = (source.width * crop.getOrElse(0) { 0f }).toInt()
-                    .coerceIn(0, source.width - 1)
-                val cy = (source.height * crop.getOrElse(1) { 0f }).toInt()
-                    .coerceIn(0, source.height - 1)
-                val cwidth = (source.width * cw).toInt()
-                    .coerceAtMost(source.width - cx).coerceAtLeast(1)
-                val cheight = (source.height * chh).toInt()
-                    .coerceAtMost(source.height - cy).coerceAtLeast(1)
-                Bitmap.createBitmap(source, cx, cy, cwidth, cheight)
+            val mirrored: Bitmap = if (flipH || flipV) {
+                val m = android.graphics.Matrix()
+                m.postScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
+                Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
             } else source
+            val cropped: Bitmap = if (cw < 0.999f || chh < 0.999f) {
+                val cx = (mirrored.width * crop.getOrElse(0) { 0f }).toInt()
+                    .coerceIn(0, mirrored.width - 1)
+                val cy = (mirrored.height * crop.getOrElse(1) { 0f }).toInt()
+                    .coerceIn(0, mirrored.height - 1)
+                val cwidth = (mirrored.width * cw).toInt()
+                    .coerceAtMost(mirrored.width - cx).coerceAtLeast(1)
+                val cheight = (mirrored.height * chh).toInt()
+                    .coerceAtMost(mirrored.height - cy).coerceAtLeast(1)
+                Bitmap.createBitmap(mirrored, cx, cy, cwidth, cheight)
+            } else mirrored
             val w = cropped.width
             val h = cropped.height
             val argb = IntArray(w * h)

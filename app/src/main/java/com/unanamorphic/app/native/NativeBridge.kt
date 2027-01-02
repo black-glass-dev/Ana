@@ -39,6 +39,27 @@ object NativeBridge {
         denoise: Float, seed: Int, outDims: IntArray
     ): ByteArray?
 
+    /** PC-grade RAW decode (LibRaw): 16-bit RGB, dims in outDims. */
+    external fun nativeDecodeRaw(path: String, outDims: IntArray): ByteArray?
+
+    /** Studio float pipeline: 16-bit RGB in -> processed 16-bit RGB out. */
+    external fun nativeStudioFilter(
+        pixels: ByteArray, w: Int, h: Int,
+        squeeze: Float, squeezeMode: Int, targetAspect: Float,
+        mumps: Float, edgeDistortion: Float,
+        flareIntensity: Float, flareLength: Float, flareThreshold: Float,
+        flareHue: Float, flareSaturation: Float,
+        halation: Float, bokehBlur: Float, ovalBokeh: Float,
+        edgeSoftness: Float, astigmatism: Float,
+        chromAbb: Float, vignette: Float,
+        lift: Float, contrast: Float, saturation: Float,
+        coatingTint: Float, tintHue: Float,
+        grain: Float, grainSize: Float, denoise: Float,
+        rotation: Int, flipH: Int, flipV: Int,
+        cropX: Float, cropY: Float, cropW: Float, cropH: Float,
+        outDims: IntArray
+    ): ByteArray?
+
     fun version(): String =
         if (isAvailable) runCatching { nativeVersion() }.getOrDefault("Kotlin fallback") else "Kotlin fallback"
 
@@ -75,6 +96,46 @@ object NativeBridge {
      * CPU fallback filter for still images (RGBA8 in, RGBA8 out).
      * Returns (pixels, width, height) or null when native is unavailable.
      */
+    fun decodeRaw(path: String): Triple<ByteArray, Int, Int>? {
+        if (!isAvailable) return null
+        return runCatching {
+            val dims = IntArray(2)
+            val out = nativeDecodeRaw(path, dims) ?: return null
+            if (dims[0] <= 0 || dims[1] <= 0) null
+            else Triple(out, dims[0], dims[1])
+        }.getOrNull()
+    }
+
+    @Suppress("LongParameterList")
+    fun applyStudio(
+        rgb16: ByteArray, w: Int, h: Int, p: LensParams,
+        crop: FloatArray, rotation: Int, flipH: Boolean, flipV: Boolean
+    ): Triple<ByteArray, Int, Int>? {
+        if (!isAvailable) return null
+        return runCatching {
+            val dims = IntArray(2)
+            val out = nativeStudioFilter(
+                rgb16, w, h,
+                p.squeeze, p.squeezeMode, p.targetAspect,
+                p.mumps, p.edgeDistortion,
+                p.flareIntensity, p.flareLength, p.flareThreshold,
+                p.flareHue, p.flareSaturation,
+                p.halation, p.bokehBlur, p.ovalBokeh,
+                p.edgeSoftness, p.astigmatism,
+                p.chromaticAberration, p.vignette,
+                p.liftBlacks, p.contrastCurve, p.saturation,
+                p.coatingTint, p.tintHue,
+                p.grain, p.grainSize, p.denoise,
+                rotation, if (flipH) 1 else 0, if (flipV) 1 else 0,
+                crop.getOrElse(0) { 0f }, crop.getOrElse(1) { 0f },
+                crop.getOrElse(2) { 1f }, crop.getOrElse(3) { 1f },
+                dims
+            ) ?: return null
+            if (dims[0] <= 0 || dims[1] <= 0) null
+            else Triple(out, dims[0], dims[1])
+        }.getOrNull()
+    }
+
     fun applyCpuFilter(
         rgba: ByteArray, w: Int, h: Int, p: LensParams
     ): Triple<ByteArray, Int, Int>? {

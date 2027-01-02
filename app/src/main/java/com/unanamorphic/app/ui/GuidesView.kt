@@ -27,6 +27,10 @@ class GuidesView(context: Context) : View(context) {
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0x55FFFFFF.toInt()
         strokeWidth = 1.5f
+        // FIELD-PROVEN BUG: style defaulted to FILL, so the "90% safe area"
+        // drawRect painted a translucent WHITE FILLED RECT over 90% of the
+        // preview — the milky veil users reported. Guides are outlines.
+        style = Paint.Style.STROKE
     }
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFF4DA3FF.toInt()

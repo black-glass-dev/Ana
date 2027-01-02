@@ -40,6 +40,11 @@ object Shaders {
         uniform vec2 uSrcSize;
         uniform vec4 uCrop;      // displayed-source crop rect: x, y, width, height
         uniform float uDenoise;
+        uniform float uFlipX;    // user horizontal flip (0/1)
+        uniform float uFlipY;    // user vertical flip (0/1)
+        uniform float uZoom;     // viewfinder zoom (inspection only)
+        uniform vec2 uPan;       // viewfinder pan (display space)
+        uniform vec2 uSrcFullSize; // full stored-frame dims (grain scale)
         uniform vec2 uOutSize;
         uniform float uDisplayAR;
         uniform float uEffStretch;
@@ -94,12 +99,25 @@ object Shaders {
         }
 
         vec4 sampleAt(vec2 displayedUv) {
-            // The user's crop rect lives in DISPLAYED-source space: map into
-            // it first, then apply metadata rotation for the stored frame.
-            vec2 d = uCrop.xy + displayedUv * uCrop.zw;
+            // User flip mirrors the DISPLAYED view; the crop rect lives in
+            // that same displayed space, so flip first, then map into it,
+            // then apply metadata rotation for the stored frame.
+            vec2 t = displayedUv;
+            t.x = mix(t.x, 1.0 - t.x, uFlipX);
+            t.y = mix(t.y, 1.0 - t.y, uFlipY);
+            vec2 d = uCrop.xy + t * uCrop.zw;
             vec2 s = rotateStored(d);
-            vec4 t = uTexMatrix * vec4(s, 0.0, 1.0);
-            return texture2D(uTex, t.xy);
+            vec4 tm = uTexMatrix * vec4(s, 0.0, 1.0);
+            return texture2D(uTex, tm.xy);
+        }
+
+        // Displayed-source coords of a sample — used to keep the film grain
+        // glued to the SOURCE pixels (stationary under crop/zoom moves).
+        vec2 grainCoords(vec2 displayedUv) {
+            vec2 t = displayedUv;
+            t.x = mix(t.x, 1.0 - t.x, uFlipX);
+            t.y = mix(t.y, 1.0 - t.y, uFlipY);
+            return (uCrop.xy + t * uCrop.zw) * uSrcFullSize;
         }
 
         // Display UV -> displayed-source UV: cover-crop to the presented
@@ -136,11 +154,27 @@ object Shaders {
             return fract(p.x * p.y);
         }
 
+        // Smooth value noise: bilinear over hashed lattice corners — the
+        // interpolation removes blockiness entirely (contrast to floor()).
+        float vnoise(vec2 x) {
+            vec2 i = floor(x);
+            vec2 f = fract(x);
+            f = f * f * (3.0 - 2.0 * f);
+            float a = hash21(i);
+            float b = hash21(i + vec2(1.0, 0.0));
+            float c = hash21(i + vec2(0.0, 1.0));
+            float d = hash21(i + vec2(1.0, 1.0));
+            return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
         void main() {
-            vec2 suv = warpUv(vUv);
+            // Viewfinder zoom/pan: inspect at full source resolution. This is
+            // a LOOK-ONLY aid — exports always render the un-zoomed frame.
+            vec2 vuv = (vUv - 0.5) / max(uZoom, 1.0) + 0.5 - uPan;
+            vec2 suv = warpUv(vuv);
             vec4 centre = sampleAt(suv);
 
-            vec2 pd = vUv - 0.5;
+            vec2 pd = vuv - 0.5;
             float radN = length(vec2(pd.x * uDisplayAR, pd.y)) /
                 max(sqrt(0.25 * uDisplayAR * uDisplayAR + 0.25), 0.001);
             float edgeMask = smoothstep(0.35, 1.0, radN);
@@ -160,26 +194,40 @@ object Shaders {
             col.g = centre.g;
             col.b = sampleAt(suv - caOff).b;
 
-            // --- chroma/luma denoise (bilateral cross, RAW / high-ISO) ------
+            // --- chroma/luma denoise (2-scale bilateral, RAW / high-ISO) ---
+            // Fine cross (1.4 px) + coarse diagonal (3.2 px): kills RAW colour
+            // speckle at both scales while the edge guards keep real detail.
             if (uDenoise > 0.001) {
-                vec2 px = 1.0 / max(uSrcSize, vec2(1.0)) * 1.5;
-                vec3 c1 = sampleAt(suv + vec2(px.x, 0.0)).rgb;
-                vec3 c2 = sampleAt(suv - vec2(px.x, 0.0)).rgb;
-                vec3 c3 = sampleAt(suv + vec2(0.0, px.y)).rgb;
-                vec3 c4 = sampleAt(suv - vec2(0.0, px.y)).rgb;
+                vec2 pxS = 1.4 / max(uSrcSize, vec2(1.0));
+                vec2 pxC = 3.2 / max(uSrcSize, vec2(1.0));
                 float l0 = luminance(col);
-                float ln = (luminance(c1) + luminance(c2) +
-                            luminance(c3) + luminance(c4)) * 0.25;
-                // chroma-only averaging first: kills green/blue speckle while
-                // keeping luminance detail
-                vec3 chromaAvg = ((col - vec3(l0)) + (c1 - vec3(luminance(c1))) +
-                    (c2 - vec3(luminance(c2))) + (c3 - vec3(luminance(c3))) +
-                    (c4 - vec3(luminance(c4)))) / 5.0;
+                vec3 chromaAvg = col - vec3(l0);
+                float lnSum = 0.0;
+                vec3 nb;
+                nb = sampleAt(suv + vec2(pxS.x, 0.0)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(-pxS.x, 0.0)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(0.0, pxS.y)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(0.0, -pxS.y)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(pxC.x, pxC.y)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(-pxC.x, pxC.y)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(pxC.x, -pxC.y)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                nb = sampleAt(suv + vec2(-pxC.x, -pxC.y)).rgb;
+                lnSum += luminance(nb); chromaAvg += nb - vec3(luminance(nb));
+                chromaAvg /= 9.0;
+                float ln = lnSum * 0.125;
                 float edgeGuard = 1.0 - clamp(abs(l0 - ln) * 4.0, 0.0, 0.9);
-                col = mix(col, vec3(l0) + chromaAvg, uDenoise * edgeGuard);
-                // gentle luma smoothing for heavy grain (keeps ~78% detail)
+                // chroma-only clean: re-anchor to the own luma
+                col = mix(vec3(l0), vec3(l0) + chromaAvg, uDenoise * edgeGuard);
+                // gentle luma smoothing (keeps ~82% luminance detail)
                 float lumaAvg = (l0 + ln) * 0.5;
-                col = mix(col, vec3(lumaAvg), uDenoise * 0.22);
+                col = mix(col, vec3(lumaAvg), uDenoise * 0.18);
                 centre = vec4(col, 1.0);  // downstream stages see clean pixels
             }
 
@@ -256,6 +304,18 @@ object Shaders {
                 col += flareTint * vec3(0.5, 0.6, 0.7) * line * line * uFlareIntensity * 0.22;
             }
 
+            // --- highlight soft-clip knee ----------------------------------------
+            // Additive stages can push pixels past 1.0; a hard clamp there
+            // posterises into colour blotches. This shoulder compresses the
+            // excess smoothly (per channel), like film hitting the shoulder.
+            {
+                vec3 KNEE = vec3(0.82);
+                vec3 over = max(col - KNEE, vec3(0.0));
+                vec3 soft = KNEE + (vec3(1.0) - KNEE) *
+                    (vec3(1.0) - exp(-over / (vec3(1.0) - KNEE)));
+                col = mix(col, soft, min(over * 40.0, vec3(1.0)));
+            }
+
             // --- colour finish ---------------------------------------------------
             float luma = luminance(col);
             vec3 tint = mix(vec3(1.0), hsl2rgb(uTintHue, 0.55, 0.60), uCoatingTint);
@@ -273,13 +333,27 @@ object Shaders {
             // Elliptical vignette.
             float vig = smoothstep(0.42, 1.05, radN);
             col *= 1.0 - uVignette * 0.75 * vig;
-            // Animated grain (stronger in shadows).
+            // --- film grain (researched model) ------------------------------------
+            // Real silver-halide grain is a FINE, spatially clumped, roughly
+            // Gaussian modulation — never square blocks. Two smooth octaves
+            // (fine plate + soft clumps) at SOURCE-pixel scale, weighted to
+            // the midtones (grain dies in the blacks and the shoulder), with
+            // a slight per-pixel chroma split. For video the pattern re-seeds
+            // per frame (floor(uTime*24)) so grain lives like a film plate;
+            // for photos time is static so the plate is rock-stable.
             if (uGrain > 0.001) {
-                vec2 gUv = suv * (uSrcSize / max(uGrainSize * 900.0, 1.0));
-                float seed = fract(uTime * 7.31) * 91.7;
-                float n = hash21(floor(gUv * 211.0) + vec2(seed, seed * 1.37)) - 0.5;
-                float gAmt = uGrain * 0.16 * (0.35 + 0.65 * (1.0 - clamp(luma2, 0.0, 1.0)));
-                col += vec3(n * gAmt);
+                vec2 gpix = grainCoords(suv);
+                float gs = clamp(uGrainSize, 0.5, 4.0);
+                float fineP = max(1.4, 1.5 * gs);
+                float clumpP = 4.2 + 3.0 * gs;
+                float fine = vnoise(gpix / fineP);
+                float clump = vnoise(gpix / clumpP);
+                float gauss = (fine * 0.62 + clump * 0.38 - 0.5) * 2.6;
+                float mid = exp(-pow((luma2 - 0.38) * 2.2, 2.0));
+                float frameSeed = floor(uTime * 24.0) * 7.13;
+                float chroma = (hash21(gpix * 0.731 + vec2(frameSeed, frameSeed * 1.37)) - 0.5) * 0.35;
+                float gAmt = uGrain * 0.14 * (0.30 + 0.70 * mid);
+                col += vec3(gauss + chroma, gauss, gauss - chroma) * gAmt;
             }
 
             // Fine dither kills 8-bit banding in smooth skies and bokeh.

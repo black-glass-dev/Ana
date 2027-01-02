@@ -113,6 +113,32 @@ class PreviewController(
     @Volatile
     private var cropRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
 
+    /**
+     * True while the user is INSIDE the crop editor: render the FULL frame
+     * (identity crop) so the overlay box sits on an undistorted image, like
+     * mainstream photo editors. On Done, editing flips back and the preview
+     * refits to the cropped region — pixel-exact WYSIWYG.
+     */
+    @Volatile
+    private var cropEditing: Boolean = false
+
+    /** User flip (mirrors the displayed view; baked into rendered exports). */
+    @Volatile
+    private var flipH: Boolean = false
+
+    @Volatile
+    private var flipV: Boolean = false
+
+    /** Viewfinder zoom/pan — inspection only, never exported. */
+    @Volatile
+    private var zoom: Float = 1f
+
+    @Volatile
+    private var panX: Float = 0f
+
+    @Volatile
+    private var panY: Float = 0f
+
     // ---------------------------------------------------------------- state
     private var surfaceTexture: SurfaceTexture? = null
     private var oesTextureId: Int = 0
@@ -157,6 +183,12 @@ class PreviewController(
         mode = Mode.VIDEO
         userRotation = 0
         metaRotation = rotation
+        flipH = false
+        flipV = false
+        zoom = 1f
+        panX = 0f
+        panY = 0f
+        cropEditing = false
         pendingBitmap = null
         attachedVideo = file
         attachedRotation = rotation
@@ -181,6 +213,12 @@ class PreviewController(
         mode = Mode.IMAGE
         userRotation = 0
         metaRotation = rotation
+        flipH = false
+        flipV = false
+        zoom = 1f
+        panX = 0f
+        panY = 0f
+        cropEditing = false
         pendingW = bitmap.width.coerceAtLeast(2)
         pendingH = bitmap.height.coerceAtLeast(2)
         recomputeDisplayDims()
@@ -232,6 +270,55 @@ class PreviewController(
     fun setCrop(rect: FloatArray) {
         cropRect = rect.copyOf()
         glView.requestRender()
+    }
+
+    /** Enters/exits the crop EDITOR (full-frame view while adjusting). */
+    fun setCropEditing(editing: Boolean) {
+        cropEditing = editing
+        glView.requestRender()
+    }
+
+    /** User flip of the displayed view. */
+    fun setFlip(h: Boolean, v: Boolean) {
+        flipH = h
+        flipV = v
+        glView.requestRender()
+    }
+
+    fun flipState(): Pair<Boolean, Boolean> = flipH to flipV
+
+    /** Zoom/pan for pinch inspection (clamped by the caller). */
+    fun setZoom(z: Float, px: Float, py: Float) {
+        zoom = z.coerceIn(1f, 8f)
+        panX = px
+        panY = py
+        glView.requestRender()
+    }
+
+    fun resetZoom() {
+        zoom = 1f
+        panX = 0f
+        panY = 0f
+        glView.requestRender()
+    }
+
+    fun zoomState(): Triple<Float, Float, Float> = Triple(zoom, panX, panY)
+
+    /** Effective crop: identity while editing, the committed rect otherwise. */
+    private fun effCrop(): FloatArray =
+        if (cropEditing) IDENTITY_CROP else cropRect
+
+    companion object {
+        private val IDENTITY_CROP = floatArrayOf(0f, 0f, 1f, 1f)
+    }
+
+    /** Displayed dims: cropped (post-rotation full frame when editing). */
+    private fun displayDims(crop: FloatArray): Pair<Int, Int> {
+        val cw = crop.getOrElse(2) { 1f }.coerceIn(0.05f, 1f)
+        val ch = crop.getOrElse(3) { 1f }.coerceIn(0.05f, 1f)
+        val w = Math.round(srcW * cw).toInt().coerceAtLeast(2)
+        val h = Math.round(srcH * ch).toInt().coerceAtLeast(2)
+        return w to h
     }
 
     private fun recomputeDisplayDims() {
@@ -555,18 +642,27 @@ class PreviewController(
                 // Only count frames when a program actually draws — otherwise
                 // the watchdog would believe a dead GL pipeline is alive.
                 if (lens.available && lens.hasOesProgram) {
+                    val crop = effCrop()
+                    val disp = displayDims(crop)
                     lens.draw(
                         texture = oesTextureId,
                         useExternal = true,
                         texMatrix = texMatrix,
                         params = if (bypass) LensParams.bypass() else params,
-                        displayW = srcW,
-                        displayH = srcH,
+                        displayW = disp.first,
+                        displayH = disp.second,
                         outW = viewW,
                         outH = viewH,
                         rotation = rotation,
                         timeSec = timeSec,
-                        crop = cropRect
+                        crop = crop,
+                        flipH = flipH,
+                        flipV = flipV,
+                        zoom = zoom,
+                        panX = panX,
+                        panY = panY,
+                        srcFullW = srcW,
+                        srcFullH = srcH
                     )
                     framesDrawn++
                 }
@@ -598,18 +694,27 @@ class PreviewController(
                     srcH = bmp.height.coerceAtLeast(2)
                 }
                 if (imageTextureId != 0) {
+                    val crop = effCrop()
+                    val disp = displayDims(crop)
                     lens.draw(
                         texture = imageTextureId,
                         useExternal = false,
                         texMatrix = LensGL.identityMatrix(),
                         params = if (bypass) LensParams.bypass() else params,
-                        displayW = srcW,
-                        displayH = srcH,
+                        displayW = disp.first,
+                        displayH = disp.second,
                         outW = viewW,
                         outH = viewH,
                         rotation = rotation,
-                        timeSec = timeSec,
-                        crop = cropRect
+                        timeSec = 0f,  // static grain plate for photos
+                        crop = crop,
+                        flipH = flipH,
+                        flipV = flipV,
+                        zoom = zoom,
+                        panX = panX,
+                        panY = panY,
+                        srcFullW = srcW,
+                        srcFullH = srcH
                     )
                     framesDrawn++
                 }

@@ -126,3 +126,45 @@ Changes shipped in v1.4:
   clear device-support error instead of a crash. A bundled LibRaw was
   rejected for this release: multi-MB NDK dependency, licence/perf risk, and
   CI fragility — revisit if DNG coverage proves insufficient.
+
+## v1.6 notes — veil root cause, film grain model, RAW studio pipeline
+
+- **The veil was never liftBlacks.** Field screenshots (DNG, guides ON) show
+  the wash ending exactly at the guides' 90% safe-area boundary: GuidesView
+  drew the safe area with a default-FILL Paint at 33% white — a filled white
+  rect over 90% of the preview. Fixed to STROKE. (The v1.5 lift-flatten help
+  but were not the root cause.)
+- **Crop as an editor workflow.** During adjustment the preview renders the
+  FULL frame with the box overlay (identity crop in the shader); on Done the
+  committed rect drives a preview refit: displayed dims = cropped dims, the
+  player aspect clamp widened to 0.55–3.2 so portrait crops render
+  unstretched. Preview and export now share the exact same displayed-dims
+  math (round(srcW·cw) × round(srcH·ch)), so what you see is what exports.
+- **Film grain (researched).** Photographic silver-halide grain: fine,
+  roughly Gaussian amplitude distribution, spatially clumped (correlated),
+  most visible in midtones, monochrome-dominant with slight chroma
+  decorrelation, re-randomised per frame in motion picture. Implementation:
+  two octaves of smooth value noise (bilinear-interpolated hashed lattice —
+  the interpolation is what removes the v1.5 square blocks) at source-pixel
+  scale (fine ≈1.5px, clumps ≈4–7px via the grainSize slider), Gaussian-ish
+  amplitude `(fine·0.62 + clump·0.38 − 0.5)·2.6`, midtone weight
+  `exp(−((luma−0.38)·2.2)²)`, per-pixel chroma split ±0.35, video re-seed
+  `floor(uTime·24)`, photos static plate. C++ studio path mirrors it
+  deterministically (seed-free).
+- **RAW: LibRaw 0.21.2 (vendored, LGPL/CDDL).** BitmapFactory "DNG support"
+  is actually the embedded JPEG/half-baked paths — the sky blotch cells in
+  the field screenshots are that decode amplified by additive halation/flare.
+  LibRaw gives real demosaic (AHD), camera WB, 16-bit output, metadata flip
+  (`user_flip = -1`) — which also fixes mirrored RAWs at the source.
+- **Studio 16-bit export.** `core/studio_filter.cpp` re-implements the shader
+  chain in float32 (same formulas/order), multi-threaded by row bands; output
+  written as true 16-bit RGB PNG by a hand-rolled PNG writer (IHDR bit-depth
+  16 / colour type 2, zlib IDAT, CRC32) since Android Bitmap is 8-bit only.
+  RAW sources run 16-bit end-to-end; 8-bit sources are upscaled (labelled in
+  the dialog).
+- **Highlight soft-clip knee.** Additive stages (streak/bokeh/halation) can
+  exceed 1.0; a hard clamp posterises into colour cells. Per-channel shoulder
+  `T + (1−T)(1−exp(−(c−T)/(1−T)))`, T=0.82, blends in only above T.
+- **EXIF mirrors.** Orientations 2/4/5/7 (flips/transposes) were ignored by
+  the decoder — mirrored captures stayed mirrored in-app. All 8 handled now,
+  plus user-facing Flip H/V baked into rendered exports.

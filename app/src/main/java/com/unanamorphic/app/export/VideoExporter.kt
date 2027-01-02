@@ -220,6 +220,8 @@ object VideoExporter {
         codecPref: CodecPreference,
         extraRotation: Int = 0,
         crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
+        flipH: Boolean = false,
+        flipV: Boolean = false,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
@@ -282,7 +284,7 @@ object VideoExporter {
             try {
                 return exportRenderedWithEncoder(
                     input, info, params, quality, pick, audioOverride, effRot,
-                    crop, isCancelled, onProgress
+                    crop, flipH, flipV, isCancelled, onProgress
                 )
             } catch (c: ExportCancelled) {
                 throw c
@@ -398,6 +400,8 @@ object VideoExporter {
         audioModeOverride: AudioMode?,
         extraRotation: Int,
         crop: FloatArray,
+        flipH: Boolean,
+        flipV: Boolean,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
@@ -718,7 +722,9 @@ object VideoExporter {
                                             outH = outH,
                                             rotation = rotation,
                                             timeSec = decInfo.presentationTimeUs / 1_000_000f,
-                                            crop = crop
+                                            crop = crop,
+                                            flipH = flipH,
+                                            flipV = flipV
                                         )
                                         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                                     }

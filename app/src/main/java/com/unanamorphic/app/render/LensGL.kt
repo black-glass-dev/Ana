@@ -168,7 +168,14 @@ class LensGL {
         outH: Int,
         rotation: Int,
         timeSec: Float,
-        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+        crop: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
+        flipH: Boolean = false,
+        flipV: Boolean = false,
+        zoom: Float = 1f,
+        panX: Float = 0f,
+        panY: Float = 0f,
+        srcFullW: Int = 0,
+        srcFullH: Int = 0
     ) {
         if (!available) return
         val prog = (if (useExternal) progOes else prog2d) ?: return
@@ -192,6 +199,15 @@ class LensGL {
             crop.getOrElse(2) { 1f }, crop.getOrElse(3) { 1f }
         )
         GLES20.glUniform1f(prog.loc("uDenoise"), params.denoise)
+        GLES20.glUniform1f(prog.loc("uFlipX"), if (flipH) 1f else 0f)
+        GLES20.glUniform1f(prog.loc("uFlipY"), if (flipV) 1f else 0f)
+        GLES20.glUniform1f(prog.loc("uZoom"), zoom)
+        GLES20.glUniform2f(prog.loc("uPan"), panX, panY)
+        GLES20.glUniform2f(
+            prog.loc("uSrcFullSize"),
+            (if (srcFullW > 0) srcFullW else displayW).toFloat(),
+            (if (srcFullH > 0) srcFullH else displayH).toFloat()
+        )
         GLES20.glUniform2f(prog.loc("uOutSize"), outW.toFloat(), outH.toFloat())
         GLES20.glUniform1f(prog.loc("uDisplayAR"), displayAR)
         GLES20.glUniform1f(prog.loc("uEffStretch"), effStretch)
