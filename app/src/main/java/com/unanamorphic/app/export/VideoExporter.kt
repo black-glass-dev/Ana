@@ -300,7 +300,9 @@ object VideoExporter {
                 val vc = caps.videoCapabilities ?: return@runCatching null
                 val bitrate = runCatching {
                     val range = vc.getBitrateRange()
-                    desiredBitrate.coerceIn(range.lower, range.upper)
+                    desiredBitrate.coerceIn(
+                        range.lower.toLong(), range.upper.toLong()
+                    )
                 }.getOrDefault(desiredBitrate)
                 val fps = desiredFps.roundToInt().coerceIn(1, 120)
                 // Shrink (aspect-preserving, even) until the encoder agrees.
