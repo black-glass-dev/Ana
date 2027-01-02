@@ -157,6 +157,10 @@ object ImageExporter {
             val lens = LensGL()
             try {
                 lens.init()
+                // If the GPU rejected the lens shader, drawing would produce a
+                // BLACK export — fail loudly instead so the CPU fallback (real
+                // pixels, subset of effects) takes over.
+                check(lens.available) { "GPU rejected the lens shader" }
                 lens.draw(
                     texture = srcTexture,
                     useExternal = false,

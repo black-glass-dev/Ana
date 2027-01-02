@@ -29,7 +29,7 @@ android {
         // local builds start at 1. Bump in keystore.properties era manually.
         val ciRun = System.getenv("CI_RUN_NUMBER")?.toIntOrNull()
         versionCode = ciRun ?: 1
-        versionName = "1.3.0"
+        versionName = "1.3.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

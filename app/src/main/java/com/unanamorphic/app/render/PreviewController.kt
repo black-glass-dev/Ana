@@ -94,6 +94,10 @@ class PreviewController(
     @Volatile
     private var directMode: Boolean = false
 
+    /** Position to resume at after an export rebind (see releasePlayerForExport). */
+    @Volatile
+    private var pendingResumeMs: Long = 0L
+
     // ---------------------------------------------------------------- state
     private var surfaceTexture: SurfaceTexture? = null
     private var oesTextureId: Int = 0
@@ -248,6 +252,37 @@ class PreviewController(
         exoPlayer = null
     }
 
+    /**
+     * Frees the hardware decoder (ExoPlayer) so a hardware ENCODER can claim
+     * the codec block — several Qualcomm OMX chips fail encoder init with
+     * NO_MEMORY while a decoder instance is still live. Returns the playback
+     * position to resume at afterwards (see [rebindAfterExport]).
+     */
+    fun releasePlayerForExport(): Long {
+        val pos = currentPositionMs()
+        runCatching { exoPlayer?.release() }
+        exoPlayer = null
+        playerStateText = "released for export"
+        glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        refreshStatus()
+        return pos
+    }
+
+    /** Re-creates the player after an export and resumes at [resumeMs]. */
+    fun rebindAfterExport(resumeMs: Long) {
+        val file = attachedVideo ?: return
+        mode = Mode.VIDEO
+        pendingResumeMs = resumeMs
+        playerStateText = "reopening"
+        glView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        if (directMode) directView.visibility = View.VISIBLE
+        glView.post { attachVideo(file, resetMedia = true) }
+        refreshStatus()
+    }
+
+    /** True when the GL path can actually present video frames. */
+    fun glVideoReady(): Boolean = directMode || (lens.available && lens.hasOesProgram)
+
     // ------------------------------------------------------------- internal
 
     /**
@@ -323,6 +358,13 @@ class PreviewController(
                 if (state == Player.STATE_READY) {
                     val d = p.duration
                     listener.onPrepared(if (d != C.TIME_UNSET && d > 0) d else 0L)
+                    if (pendingResumeMs > 0L) {
+                        val target = if (d != C.TIME_UNSET && d > 0) {
+                            pendingResumeMs.coerceIn(0L, d)
+                        } else pendingResumeMs
+                        runCatching { p.seekTo(target) }
+                        pendingResumeMs = 0L
+                    }
                 }
                 if (state == Player.STATE_ENDED) listener.onPositionHint()
                 refreshStatus()
@@ -462,19 +504,23 @@ class PreviewController(
                     st.updateTexImage()
                     st.getTransformMatrix(texMatrix)
                 }
-                lens.draw(
-                    texture = oesTextureId,
-                    useExternal = true,
-                    texMatrix = texMatrix,
-                    params = params,
-                    displayW = srcW,
-                    displayH = srcH,
-                    outW = viewW,
-                    outH = viewH,
-                    rotation = rotation,
-                    timeSec = timeSec
-                )
-                framesDrawn++
+                // Only count frames when a program actually draws — otherwise
+                // the watchdog would believe a dead GL pipeline is alive.
+                if (lens.available && lens.hasOesProgram) {
+                    lens.draw(
+                        texture = oesTextureId,
+                        useExternal = true,
+                        texMatrix = texMatrix,
+                        params = params,
+                        displayW = srcW,
+                        displayH = srcH,
+                        outW = viewW,
+                        outH = viewH,
+                        rotation = rotation,
+                        timeSec = timeSec
+                    )
+                    framesDrawn++
+                }
             }
             Mode.IMAGE -> {
                 pendingBitmap?.let { bmp ->

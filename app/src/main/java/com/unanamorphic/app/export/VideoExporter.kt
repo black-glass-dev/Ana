@@ -277,7 +277,8 @@ object VideoExporter {
             } catch (t: Throwable) {
                 Log.w(TAG, "Encoder attempt ${pick.codecName} ${pick.width}x${pick.height} failed", t)
                 errors.append("${pick.width}×${pick.height}·${pick.codecName}: ")
-                    .append(t.message ?: t.javaClass.simpleName).append("\n")
+                    .append(t.message?.take(180) ?: "(init failed: ${t.javaClass.simpleName})")
+                    .append("\n")
             }
         }
         return VideoExportResult(
@@ -325,7 +326,15 @@ object VideoExporter {
                     )
                 }.getOrDefault(desiredBitrate)
                 val fps = desiredFps.roundToInt().coerceIn(1, 120)
-                // Shrink (aspect-preserving, even) until the encoder agrees.
+                // Vendor encoders commonly require width/height multiples of
+                // their alignment (e.g. 16 on Qualcomm OMX) — a 4096×1714
+                // request passes the advertised ranges but fails configure.
+                val wAlign = runCatching { vc.widthAlignment }.getOrDefault(2)
+                    .coerceAtLeast(2)
+                val hAlign = runCatching { vc.heightAlignment }.getOrDefault(2)
+                    .coerceAtLeast(2)
+                fun alignDown(v: Int, a: Int): Int = (v / a) * a
+                // Shrink (aspect-preserving, aligned) until the encoder agrees.
                 val scales = floatArrayOf(
                     1f, 0.95f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f, 0.6f, 0.5f, 0.4f, 0.25f
                 )
@@ -334,8 +343,12 @@ object VideoExporter {
                 var chosenFps = fps
                 outer@ for (fpsOpt in fpsOptions) {
                     for (sc in scales) {
-                        val w = evenDown((desiredW * sc).roundToInt()).coerceAtLeast(16)
-                        val h = evenDown((desiredH * sc).roundToInt()).coerceAtLeast(16)
+                        val w = alignDown(
+                            (desiredW * sc).roundToInt().coerceAtLeast(16), wAlign
+                        ).coerceAtLeast(16)
+                        val h = alignDown(
+                            (desiredH * sc).roundToInt().coerceAtLeast(16), hAlign
+                        ).coerceAtLeast(16)
                         if (vc.areSizeAndRateSupported(w, h, fpsOpt.toDouble())) {
                             chosen = intArrayOf(w, h)
                             chosenFps = fpsOpt

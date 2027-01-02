@@ -10,7 +10,7 @@
 | `native/NativeBridge.kt` | JNI facade with pure‑Kotlin fallback if the .so is missing |
 | `cpp/core/` | Platform‑independent C++17 core: geometry/bitrate maths, CPU image filter (host‑testable, no Android headers) |
 | `cpp/jni_bridge.cpp` | Thin JNI exports over `cpp/core` |
-| `render/Shaders.kt` | GLSL ES 2.0 sources (2D + external‑OES variants from one body) |
+| guidesView | GLSL ES 2.0 sources (2D + external‑OES variants from one body) |
 | `render/LensGL.kt` | Program/quad/FBO helpers; one draw routine for screen, encoder surface, image FBO |
 | `render/PreviewController.kt` | `GLSurfaceView` renderer + Media3 ExoPlayer→`SurfaceTexture` video, bitmap‑texture image mode, continuous rendering while video plays. **Rebuilds every GL object on every `onSurfaceCreated`** (the EGL context dies whenever the surface goes away, e.g. the file picker). **Watchdog fallback**: if playing video draws no GL frames for 3 s, playback is re-bound to a plain `TextureView` (`directView`) so footage is always visible; the status chip reports `DIRECT VIEW (no lens)` |
 | `export/VideoExporter.kt` | Mode L remux + Mode R decode→GL→encode→mux pump, audio copy/transcode, progress + cancel |

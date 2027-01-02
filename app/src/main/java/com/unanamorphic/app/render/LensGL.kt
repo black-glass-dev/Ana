@@ -27,8 +27,15 @@ class LensGL {
         fun attrib(name: String): Int = GLES20.glGetAttribLocation(handle, name)
     }
 
+    @Volatile
     private var progOes: Program? = null
+
+    @Volatile
     private var prog2d: Program? = null
+
+    /** Whether the external-texture (video) program exists in this context. */
+    val hasOesProgram: Boolean
+        get() = progOes != null
 
     /** False if even the fallback program failed — draw() then no-ops. */
     @Volatile
@@ -58,32 +65,46 @@ class LensGL {
      * its own first frame on every device. (v1.0 crashed here via an
      * uncaught IllegalStateException on the GL thread.)
      */
+    /**
+     * Compiles the programs. NEVER throws; each variant is tried
+     * independently so a failure in one can no longer silence the rest:
+     *  - 2D (photos) compiles first — it must never be blocked by OES issues
+     *  - OES (video) tries four variants (see Shaders.fragmentOesVariants)
+     * If nothing compiles, available=false and draw() no-ops while the
+     * watchdog switches playback to the direct view.
+     */
     fun init() {
-        if (progOes != null) return
-        try {
-            progOes = Program(compileProgram(Shaders.fragmentOes), true)
-            prog2d = Program(compileProgram(Shaders.fragment2d), false)
-            available = true
-            modeName = "full shader"
-            Log.i(TAG, "LensGL ready (OES=${progOes!!.handle}, 2D=${prog2d!!.handle})")
-        } catch (t: Throwable) {
-            Log.e(TAG, "Full lens shader failed, trying fallback passthrough", t)
-            runCatching { progOes?.let { GLES20.glDeleteProgram(it.handle) } }
-            runCatching { prog2d?.let { GLES20.glDeleteProgram(it.handle) } }
-            progOes = null
-            prog2d = null
-            try {
-                progOes = Program(compileProgram(Shaders.fragmentFallbackOes), true)
-                prog2d = Program(compileProgram(Shaders.fragmentFallback2d), false)
-                available = true
-                modeName = "FALLBACK shader"
-                Log.w(TAG, "LensGL FALLBACK passthrough active (effects degraded)")
-            } catch (t2: Throwable) {
-                Log.e(TAG, "Fallback shader also failed; rendering disabled", t2)
-                available = false
-                modeName = "shader UNAVAILABLE"
+        if (progOes != null && prog2d != null) return
+        if (prog2d == null) {
+            prog2d = compileOrNull(Shaders.fragment2d)?.let { Program(it, false) }
+        }
+        var usedFallback = false
+        if (progOes == null) {
+            for ((idx, src) in Shaders.fragmentOesVariants.withIndex()) {
+                val handle = compileOrNull(src)
+                if (handle != null) {
+                    progOes = Program(handle, true)
+                    usedFallback = idx >= 2
+                    break
+                }
             }
         }
+        available = prog2d != null || progOes != null
+        modeName = when {
+            progOes != null && prog2d != null && usedFallback -> "FALLBACK shader"
+            progOes != null && prog2d != null -> "full shader"
+            progOes != null -> "video shader only"
+            prog2d != null -> "2D shader only (video: direct view)"
+            else -> "shader UNAVAILABLE"
+        }
+        Log.i(TAG, "LensGL init: $modeName")
+    }
+
+    private fun compileOrNull(src: String): Int? = try {
+        compileProgram(src)
+    } catch (t: Throwable) {
+        Log.e(TAG, "Shader variant failed: ${t.message?.take(200)}")
+        null
     }
 
     fun release() {

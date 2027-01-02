@@ -165,7 +165,7 @@ class MainActivity : AppCompatActivity() {
         val p = preview ?: return
         if (p.isDirectMode()) return
         val frames = p.framesDrawn
-        if (p.isPlaying() && frames == lastFramesSeen) {
+        if (p.isPlaying() && (!p.glVideoReady() || frames == lastFramesSeen)) {
             blackFramesSec += 0.25f
             if (blackFramesSec >= 3f) {
                 blackFramesSec = 0f
@@ -1467,6 +1467,14 @@ class MainActivity : AppCompatActivity() {
         val snapshot = params
         exportCancelled.set(false)
         acquireWakeLock()
+        // Rendered video export needs the hardware ENCODER; on several
+        // Qualcomm OMX chips encoder init fails with NO_MEMORY while ExoPlayer
+        // still holds a decoder instance — so free it for the export and
+        // resume playback at the same position afterwards.
+        var resumePos = 0L
+        if (isVideo && modeRendered) {
+            resumePos = preview?.releasePlayerForExport() ?: 0L
+        }
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1613,6 +1621,9 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 releaseWakeLock()
+                if (isVideo && modeRendered) {
+                    mainHandler.post { preview?.rebindAfterExport(resumePos) }
+                }
             }
         }
     }
