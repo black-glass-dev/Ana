@@ -85,6 +85,7 @@ object VideoExporter {
     fun exportRemux(
         input: File,
         info: MediaProbeInfo,
+        extraRotation: Int = 0,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
@@ -130,8 +131,9 @@ object VideoExporter {
                 }
             }
             require(muxTrackCount > 0) { "No copyable media tracks were found." }
-            if (info.rotation != 0) {
-                runCatching { muxer!!.setOrientationHint(info.rotation) }
+            val remuxRot = ((info.rotation + extraRotation) % 360 + 360) % 360
+            if (remuxRot != 0) {
+                runCatching { muxer!!.setOrientationHint(remuxRot) }
             }
             muxer!!.start()
             muxerStarted = true
@@ -216,11 +218,16 @@ object VideoExporter {
         params: LensParams,
         quality: ExportQuality,
         codecPref: CodecPreference,
+        extraRotation: Int = 0,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
-        val displayW = info.displayWidth.coerceAtLeast(16)
-        val displayH = info.displayHeight.coerceAtLeast(16)
+        val effRot = ((info.rotation + extraRotation) % 360 + 360) % 360
+        val rotSwap = effRot == 90 || effRot == 270
+        val displayW = (if (rotSwap) info.displayHeight else info.displayWidth)
+            .coerceAtLeast(16)
+        val displayH = (if (rotSwap) info.displayWidth else info.displayHeight)
+            .coerceAtLeast(16)
         val fps = info.frameRate.takeIf { it > 0f } ?: 30f
         val maxDim = if (codecPref == CodecPreference.HEVC) 7680 else 4096
         val (wantW, wantH) = NativeBridge.computeOutputSize(
