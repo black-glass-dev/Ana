@@ -174,6 +174,18 @@ data class LensParams(
     }
 
     companion object {
+        /** Neutral "Before" state: the original frame, no lens at all. */
+        fun bypass(): LensParams = LensParams(
+            squeeze = 1f, squeezeMode = 0, targetAspect = 0f,
+            mumps = 0f, edgeDistortion = 0f,
+            flareIntensity = 0f, flareLength = 0f, flareThreshold = 0.95f,
+            flareHue = 215f, flareSaturation = 0f, halation = 0f,
+            bokehBlur = 0f, ovalBokeh = 0f, edgeSoftness = 0f, astigmatism = 0f,
+            chromaticAberration = 0f, vignette = 0f,
+            liftBlacks = 0f, contrastCurve = 0f, saturation = 1f,
+            coatingTint = 0f, tintHue = 220f, grain = 0f, grainSize = 1f
+        )
+
         fun fromStorageString(raw: String?): LensParams {
             if (raw.isNullOrBlank()) return LensParams()
             var p = LensParams()

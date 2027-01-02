@@ -94,6 +94,6 @@ class GuidesView(context: Context) : View(context) {
         canvas.drawLine(left + fw, top + fh - cl, left + fw, top + fh, corner)
         canvas.drawLine(left + fw - cl, top + fh, left + fw, top + fh, corner)
         val label = String.format(java.util.Locale.US, "%.2f:1", displayAR)
-        canvas.drawText(label, left + 10f, top + 34f, textPaint)
+        canvas.drawText(label, left + 10f, top + fh - 14f, textPaint)
     }
 }

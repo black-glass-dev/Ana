@@ -48,11 +48,12 @@ object ImageExporter {
         params: LensParams,
         format: ImageFormat,
         outputFile: File,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        extraRotation: Int = 0
     ): ImageExportResult {
         onProgress(0.15f)
         return try {
-            exportWithGl(source, params, format, outputFile, onProgress)
+            exportWithGl(source, params, format, outputFile, onProgress, extraRotation)
         } catch (t: Throwable) {
             Log.w(TAG, "GL image export failed, trying CPU fallback", t)
             exportWithCpu(source, params, format, outputFile, onProgress)
@@ -64,7 +65,8 @@ object ImageExporter {
         params: LensParams,
         format: ImageFormat,
         outputFile: File,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        extraRotation: Int
     ): ImageExportResult {
         val eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
@@ -115,7 +117,13 @@ object ImageExporter {
                 work = Bitmap.createScaledBitmap(source, nw, nh, true)
             }
 
-            val (outW, outH) = NativeBridge.computeOutputSize(work.width, work.height, params)
+            val effRot = ((extraRotation % 360) + 360) % 360
+            val rotSwap = effRot == 90 || effRot == 270
+            val (outW, outH) = NativeBridge.computeOutputSize(
+                if (rotSwap) work.height else work.width,
+                if (rotSwap) work.width else work.height,
+                params
+            )
 
             // Source texture.
             val ids = IntArray(1)
@@ -166,11 +174,11 @@ object ImageExporter {
                     useExternal = false,
                     texMatrix = LensGL.identityMatrix(),
                     params = params,
-                    displayW = work.width,
-                    displayH = work.height,
+                    displayW = if (rotSwap) work.height else work.width,
+                    displayH = if (rotSwap) work.width else work.height,
                     outW = outW,
                     outH = outH,
-                    rotation = 0,
+                    rotation = effRot,
                     timeSec = 0.5f
                 )
             } finally {

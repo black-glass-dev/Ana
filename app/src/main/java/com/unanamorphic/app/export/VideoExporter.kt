@@ -269,7 +269,7 @@ object VideoExporter {
         for ((pick, audioOverride) in attempts.values) {
             try {
                 return exportRenderedWithEncoder(
-                    input, info, params, quality, pick, audioOverride,
+                    input, info, params, quality, pick, audioOverride, effRot,
                     isCancelled, onProgress
                 )
             } catch (c: ExportCancelled) {
@@ -384,12 +384,16 @@ object VideoExporter {
         quality: ExportQuality,
         pick: EncoderPick,
         audioModeOverride: AudioMode?,
+        extraRotation: Int,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit
     ): VideoExportResult {
-        val rotation = info.rotation
-        val displayW = info.displayWidth.coerceAtLeast(16)
-        val displayH = info.displayHeight.coerceAtLeast(16)
+        val rotation = ((info.rotation + extraRotation) % 360 + 360) % 360
+        val rotSwap = rotation == 90 || rotation == 270
+        val displayW = (if (rotSwap) info.displayHeight else info.displayWidth)
+            .coerceAtLeast(16)
+        val displayH = (if (rotSwap) info.displayWidth else info.displayHeight)
+            .coerceAtLeast(16)
         val encoderMime = pick.mime
         val fps = pick.fps.toFloat()
         val outW = pick.width

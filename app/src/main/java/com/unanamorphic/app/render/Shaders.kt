@@ -135,12 +135,20 @@ object Shaders {
             vec2 suv = warpUv(vUv);
             vec4 centre = sampleAt(suv);
 
-            // --- lateral chromatic aberration -------------------------------
+            vec2 pd = vUv - 0.5;
+            float radN = length(vec2(pd.x * uDisplayAR, pd.y)) /
+                max(sqrt(0.25 * uDisplayAR * uDisplayAR + 0.25), 0.001);
+            float edgeMask = smoothstep(0.35, 1.0, radN);
+
+            // --- lateral chromatic aberration (edge-weighted, mostly
+            //     horizontal — like a cylindrical element) -------------------
             vec2 dirC = suv - 0.5;
             float radC = length(dirC * vec2(uDisplayAR, 1.0));
             vec2 caOff = vec2(0.0);
             if (radC > 0.0001) {
                 caOff = (dirC / radC) * (uChromAbb * 0.014 * radC);
+                caOff.x *= 1.0 + 0.8 * edgeMask;
+                caOff.y *= 0.6 + 0.6 * edgeMask;
             }
             vec3 col;
             col.r = sampleAt(suv + caOff).r;
@@ -171,52 +179,53 @@ object Shaders {
             // Astigmatism biases which axis' blur dominates the soft areas.
             vec3 softBlur = mix(hBlur, vBlur, 0.35 + 0.4 * uAstigmatism);
 
-            vec2 pd = vUv - 0.5;
-            float radN = length(vec2(pd.x * uDisplayAR, pd.y)) /
-                max(sqrt(0.25 * uDisplayAR * uDisplayAR + 0.25), 0.001);
-            float edgeMask = smoothstep(0.35, 1.0, radN);
-
             // Edge softness: blend toward the blurred image near the edges.
             col = mix(col, softBlur, clamp(uEdgeSoftness * edgeMask * 0.9, 0.0, 1.0));
 
-            // --- oval-bokeh highlight bleed ---------------------------------
+            // --- oval-bokeh: SPREAD highlights into ovals instead of
+            //     blurring the whole frame -----------------------------------
             float blurLuma = luminance(softBlur);
-            float bleed = uBokehBlur * smoothstep(0.45, 0.95, blurLuma) * 0.85;
-            col = mix(col, softBlur, clamp(bleed, 0.0, 1.0));
+            vec3 hotSpread = softBlur * smoothstep(0.50, 0.95, blurLuma);
+            col += hotSpread * uBokehBlur * 0.85;
+            col = mix(col, softBlur, clamp(uBokehBlur * 0.16, 0.0, 0.30));
 
-            // --- halation -----------------------------------------------------
-            vec3 halo = max(softBlur - col, vec3(0.0));
+            // --- halation: bright cores bleed a WARM glow into the surround
+            //     (film back-reflectance) ------------------------------------
             vec3 warmTint = mix(vec3(1.0), hsl2rgb(28.0, 0.55, 0.62), 0.6);
-            col += halo * uHalation * 1.4 * warmTint;
-            float hotGlow = pow(max(luminance(col) - 0.60, 0.0), 2.0);
-            col += vec3(1.0, 0.82, 0.62) * hotGlow * uHalation * 0.35;
+            float core = smoothstep(0.60, 1.0, blurLuma);
+            col += warmTint * softBlur * core * uHalation * 0.85;
+            float hotGlow = pow(max(luminance(col) - 0.65, 0.0), 2.0);
+            col += vec3(1.0, 0.82, 0.62) * hotGlow * uHalation * 0.30;
 
             // --- horizontal streak flare --------------------------------------
             if (uFlareIntensity > 0.001) {
+                // Researched model: bright-pass -> horizontal 1D convolution
+                // -> tint -> ADD over the scene. Real cylindrical elements
+                // scatter light energy sideways; they never average it.
                 float reach = 0.05 + uFlareLength * 0.45;
                 vec3 flareTint = mix(vec3(1.0), hsl2rgb(uFlareHue, uFlareSaturation, 0.62),
                                      clamp(uFlareSaturation + 0.15, 0.0, 1.0));
                 float denom = max(1.0 - uFlareThreshold, 0.02);
-                vec3 acc = vec3(0.0);
-                float wSum = 0.0;
+                vec3 energy = vec3(0.0);
+                float hits = 0.0;
                 for (int i = 0; i < 25; i++) {
                     float fi = float(i) - 12.0;
                     float t = abs(fi) / 12.0;
-                    float off = sign(fi) * reach * pow(max(t, 0.001), 1.5);
+                    float off = sign(fi) * reach * pow(max(t, 0.001), 1.35);
                     vec3 s = sampleAt(suv + vec2(off, 0.0)).rgb;
-                    float bright = pow(clamp((luminance(s) - uFlareThreshold) / denom, 0.0, 1.0), 1.4);
-                    float wgt = bright * (1.0 - t * 0.55);
-                    if (abs(fi) < 0.5) { wgt = 0.0; }
-                    acc += s * wgt;
-                    wSum += wgt;
+                    float b = clamp((luminance(s) - uFlareThreshold) / denom, 0.0, 1.0);
+                    b = b * b;                       // hot sources dominate
+                    float kern = exp(-t * 2.4);      // exponential falloff
+                    if (abs(fi) < 0.5) { kern = 0.0; }
+                    energy += flareTint * s * b * kern;
+                    hits += b * kern;
                 }
-                float centreBright = pow(
-                    clamp((luminance(centre.rgb) - uFlareThreshold) / denom, 0.0, 1.0), 1.4);
-                acc += centre.rgb * centreBright;
-                wSum += centreBright;
-                vec3 streak = (wSum > 0.0001) ? (acc / wSum) : vec3(0.0);
-                float strength = uFlareIntensity * clamp(wSum * 1.6, 0.0, 1.0);
-                col += flareTint * streak * strength * 0.85;
+                float centreB = clamp((luminance(centre.rgb) - uFlareThreshold) / denom, 0.0, 1.0);
+                col += flareTint * centre.rgb * centreB * centreB * uFlareIntensity * 0.9;
+                col += energy * uFlareIntensity * 1.35;
+                // soft ambient bloom hugging the streak line
+                float line = clamp(hits * 0.55, 0.0, 1.0);
+                col += flareTint * vec3(0.5, 0.6, 0.7) * line * line * uFlareIntensity * 0.22;
             }
 
             // --- colour finish ---------------------------------------------------
@@ -245,7 +254,9 @@ object Shaders {
                 col += vec3(n * gAmt);
             }
 
-            gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+            // Fine dither kills 8-bit banding in smooth skies and bokeh.
+            float dither = (hash21(gl_FragCoord.xy * 0.731 + fract(uTime)) - 0.5) / 128.0;
+            gl_FragColor = vec4(clamp(col + vec3(dither), 0.0, 1.0), 1.0);
         }
     """.trimIndent()
 

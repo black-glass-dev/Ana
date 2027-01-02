@@ -74,3 +74,23 @@ slider (1.00–2.20) with those presets one tap away.
 - ARIOFILM / Cameratech explainers — desqueeze tables, front vs rear element
 - Android `MediaCodec`/`MediaMuxer`/`MediaExtractor` docs + Grafika samples
 - pzhangleo/android-transcoder — MediaCodec→GL→MediaCodec transcode pattern
+
+
+## Effect model v1.4 (implementation notes, 2027-01-02)
+
+Grounded in: 1D-convolution anamorphic streak pipelines (bright-pass →
+horizontal-only convolution → tint → **additive** blend — cylindrical
+elements scatter energy sideways, they never average the scene), plus the
+classic references already cited above (blue coating tint, oval bokeh,
+motivated streaks only above a luminance threshold).
+
+Changes shipped in v1.4:
+- Streak flare: bright-pass squared (hot sources dominate) × exponential
+  kernel (e^-2.4t) × 25 horizontal taps, ADDED as tinted energy; centre
+  contribution kept separate; soft line bloom hugs the streak.
+- Oval bokeh: highlights spread into ovals (smoothstep bright-pass on the
+  directional blur) instead of blending the whole frame toward a blur.
+- Halation: warm tint × blurred bright-core (thresholded), plus a small
+  hot-glow term.
+- Lateral CA: edge-weighted, mostly horizontal (cylindrical signature).
+- Final: ±1/255 hash dither kills 8-bit banding in skies/bokeh.

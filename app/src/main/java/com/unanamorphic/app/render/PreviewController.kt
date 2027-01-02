@@ -94,6 +94,17 @@ class PreviewController(
     @Volatile
     private var directMode: Boolean = false
 
+    /** Before/After compare: true renders the ORIGINAL frame (no lens). */
+    @Volatile
+    private var bypass: Boolean = false
+
+    // ------------------------------------------------------- user rotation
+    @Volatile
+    private var userRotation: Int = 0
+
+    @Volatile
+    private var metaRotation: Int = 0
+
     /** Position to resume at after an export rebind (see releasePlayerForExport). */
     @Volatile
     private var pendingResumeMs: Long = 0L
@@ -140,14 +151,14 @@ class PreviewController(
 
     fun loadVideo(file: File, rotation: Int, displayW: Int, displayH: Int) {
         mode = Mode.VIDEO
-        this.rotation = rotation
-        srcW = displayW.coerceAtLeast(2)
-        srcH = displayH.coerceAtLeast(2)
+        userRotation = 0
+        metaRotation = rotation
         pendingBitmap = null
         attachedVideo = file
         attachedRotation = rotation
-        pendingW = srcW
-        pendingH = srcH
+        pendingW = displayW.coerceAtLeast(2)
+        pendingH = displayH.coerceAtLeast(2)
+        recomputeDisplayDims()
         playerStateText = "opening"
         // While video plays, render continuously: updateTexImage then runs
         // every vsync even if a device's frame-available callbacks never
@@ -164,9 +175,11 @@ class PreviewController(
 
     fun loadImage(bitmap: Bitmap, rotation: Int = 0) {
         mode = Mode.IMAGE
-        this.rotation = rotation
-        srcW = bitmap.width.coerceAtLeast(2)
-        srcH = bitmap.height.coerceAtLeast(2)
+        userRotation = 0
+        metaRotation = rotation
+        pendingW = bitmap.width.coerceAtLeast(2)
+        pendingH = bitmap.height.coerceAtLeast(2)
+        recomputeDisplayDims()
         attachedVideo = null
         pendingBitmap = bitmap
         lastImageBitmap = bitmap
@@ -194,6 +207,31 @@ class PreviewController(
     }
 
     fun requestRedraw() = glView.requestRender()
+
+    /** Hold-to-compare "Before": draw the untouched source frame. */
+    fun setBypass(b: Boolean) {
+        bypass = b
+        glView.requestRender()
+    }
+
+    /** Rotates the MEDIA (not the UI): preview, guides and export follow. */
+    fun rotateBy(deg: Int) {
+        userRotation = ((userRotation + deg) % 360 + 360) % 360
+        recomputeDisplayDims()
+        glView.requestRender()
+        refreshStatus()
+    }
+
+    fun userRotationDeg(): Int = userRotation
+
+    private fun recomputeDisplayDims() {
+        rotation = ((metaRotation + userRotation) % 360 + 360) % 360
+        val swapped = rotation == 90 || rotation == 270
+        val w = pendingW.coerceAtLeast(2)
+        val h = pendingH.coerceAtLeast(2)
+        srcW = if (swapped) h else w
+        srcH = if (swapped) w else h
+    }
 
     fun play() {
         glView.post { runCatching { exoPlayer?.play() } }
@@ -511,7 +549,7 @@ class PreviewController(
                         texture = oesTextureId,
                         useExternal = true,
                         texMatrix = texMatrix,
-                        params = params,
+                        params = if (bypass) LensParams.bypass() else params,
                         displayW = srcW,
                         displayH = srcH,
                         outW = viewW,
@@ -553,7 +591,7 @@ class PreviewController(
                         texture = imageTextureId,
                         useExternal = false,
                         texMatrix = LensGL.identityMatrix(),
-                        params = params,
+                        params = if (bypass) LensParams.bypass() else params,
                         displayW = srcW,
                         displayH = srcH,
                         outW = viewW,

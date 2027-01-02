@@ -110,6 +110,7 @@ class MainActivity : AppCompatActivity() {
     private var lastFramesSeen = 0L
     private var blackFramesSec = 0f
     private var fallbackAnnounced = false
+    private var compareHeld = false
     private var heightSpring: SpringValue? = null
     private var playStyledPlaying: Boolean? = null
     private var scrubbing = false
@@ -138,7 +139,7 @@ class MainActivity : AppCompatActivity() {
             if (::statusChip.isInitialized) {
                 preview?.refreshStatus()
                 val st = preview?.statusText ?: "engine unavailable"
-                statusChip.text = st
+                statusChip.text = if (compareHeld) "BEFORE · original frame" else st
                 statusChip.setTextColor(
                     when {
                         st.contains("UNAVAILABLE") || st.contains("⚠") ->
@@ -355,6 +356,22 @@ class MainActivity : AppCompatActivity() {
             )
         )
         guidesView = GuidesView(this)
+        // Hold anywhere on the picture → see the ORIGINAL (Before);
+        // release → back to the lens look (After).
+        guidesView.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    compareHeld = true
+                    preview?.setBypass(true)
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    compareHeld = false
+                    preview?.setBypass(false)
+                }
+            }
+            true
+        }
         playerBox.addView(
             guidesView,
             FrameLayout.LayoutParams(
@@ -489,6 +506,27 @@ class MainActivity : AppCompatActivity() {
             )
             background = Ui.glassBg(UiColors.panel, null, 0f, this@MainActivity)
         }
+        val beforeBtn = Ui.pill(this, "Before · hold") { }.apply {
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        compareHeld = true
+                        preview?.setBypass(true)
+                    }
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        compareHeld = false
+                        preview?.setBypass(false)
+                    }
+                }
+                true
+            }
+        }
+        bottom.addView(beforeBtn)
+        val beforeGap = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        }
+        bottom.addView(beforeGap)
         guidesBtn = Ui.ghostButton(this, "Guides") { toggleGuides() }
         bottom.addView(guidesBtn)
         val spacer = View(this).apply {
@@ -724,6 +762,22 @@ class MainActivity : AppCompatActivity() {
             onParamChanged("targetAspect", v)
         }
         framingCard.addView(targetRow!!)
+
+        // Media rotation card
+        val mediaCard = card(panel)
+        mediaCard.addView(Ui.sectionTitle(this, "Media rotation"))
+        mediaCard.addView(Ui.hintText(
+            this,
+            "Rotate the source media 90° at a time. Preview, guides and the " +
+                "exported file all follow the rotation."
+        ))
+        val rotRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rotRow.addView(Ui.pill(this, "↺ 90° left") { rotateMedia(-90) })
+        rotRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 8f), 1)
+        })
+        rotRow.addView(Ui.pill(this, "↻ 90° right") { rotateMedia(90) })
+        mediaCard.addView(rotRow)
 
         // Actions
         val actions = LinearLayout(this).apply {
@@ -993,10 +1047,28 @@ class MainActivity : AppCompatActivity() {
         preview?.requestRedraw()
     }
 
-    private fun currentDisplayDims(): Pair<Int, Int> = when (val c = current) {
-        is CurrentMedia.Video -> c.info.displayWidth to c.info.displayHeight
-        is CurrentMedia.Image -> c.info.displayWidth to c.info.displayHeight
-        else -> 16 to 9
+    private fun currentDisplayDims(): Pair<Int, Int> {
+        val user = preview?.userRotationDeg() ?: 0
+        val swapped = user == 90 || user == 270
+        return when (val c = current) {
+            is CurrentMedia.Video -> {
+                val base = c.info.displayWidth to c.info.displayHeight
+                if (swapped) base.second to base.first else base
+            }
+            is CurrentMedia.Image -> {
+                val base = c.info.displayWidth to c.info.displayHeight
+                if (swapped) base.second to base.first else base
+            }
+            else -> 16 to 9
+        }
+    }
+
+    private fun rotateMedia(deg: Int) {
+        preview?.rotateBy(deg)
+        updateGuides()
+        adjustPlayerHeight()
+        val total = preview?.userRotationDeg() ?: 0
+        toast("Rotated — total ${total}°")
     }
 
     private fun updateGuides() {
@@ -1529,6 +1601,7 @@ class MainActivity : AppCompatActivity() {
                     if (modeRendered) {
                         val result = VideoExporter.exportRendered(
                             media.file, media.info, snapshot, quality, codec,
+                            extraRotation = preview?.userRotationDeg() ?: 0,
                             isCancelled = { exportCancelled.get() },
                             onProgress = ::onProgress
                         )
@@ -1555,6 +1628,7 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         val result = VideoExporter.exportRemux(
                             media.file, media.info,
+                            extraRotation = preview?.userRotationDeg() ?: 0,
                             isCancelled = { exportCancelled.get() },
                             onProgress = ::onProgress
                         )
@@ -1581,7 +1655,8 @@ class MainActivity : AppCompatActivity() {
                     val name = FilePublish.exportFileName(imageFormat.extension)
                     val temp = File(File(cacheDir, "exports").apply { mkdirs() }, name)
                     val result = ImageExporter.exportImage(
-                        bmp, snapshot, imageFormat, temp, ::onProgress
+                        bmp, snapshot, imageFormat, temp, ::onProgress,
+                        extraRotation = preview?.userRotationDeg() ?: 0
                     )
                     check(result.success && result.outputFile != null) { result.message }
                     val uri = FilePublish.publish(this, temp, name, false)

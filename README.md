@@ -92,6 +92,11 @@ docs/                      Research, plan, architecture, QA, Play Store guide
 
 ## Status
 
+v1.4: researched effect model (additive streak convolution, highlight-spread
+oval bokeh, warm core-weighted halation, fine dither), full media ROTATION
+(±90° for preview/guides/export), and hold-to-compare Before/After (hold the
+button or the picture to see the original frame).
+
 v1.3: guaranteed-visible preview (watchdog falls back to a direct
 TextureView if a device's GL/OES chain never presents frames — the lens
 effects stay honest about being disabled via the status chip), continuous
