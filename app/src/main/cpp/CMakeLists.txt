@@ -19,6 +19,9 @@ add_library(unanamorphic_core STATIC
     core/raw_decoder.cpp)
 target_include_directories(unanamorphic_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(unanamorphic_core PUBLIC cxx_std_17)
+# raw_decoder.cpp (LibRaw wrapper) uses try/catch — needs exceptions even
+# though the app module globally builds with -fno-exceptions.
+target_compile_options(unanamorphic_core PRIVATE -fexceptions -frtti)
 target_link_libraries(unanamorphic_core PUBLIC libraw_static)
 
 # Android shared library loaded by NativeBridge.kt.
